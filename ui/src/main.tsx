@@ -119,8 +119,12 @@ export default function App() {
     if (!entries.some(entry => entry.name.toLowerCase() === "pg0.exe")) entries.push({ name: "pg0.exe", path: state().pg0.path ?? "", version: state().pg0.version, size: 0 });
     // bin is installed by Autark and then updates itself and every tool it manages.
     if (!entries.some(entry => entry.name.toLowerCase() === "bin.exe")) entries.push({ name: "bin.exe", path: "", version: null, size: 0 });
+    // A marketplace app that installs through bin already has its own card, so its
+    // binary is not a built-in tool.
+    const appBinaries = new Set(state().apps.filter(a => a.installed && !a.local).map(a => a.id.toLowerCase()));
     // The detail page reads state().pg0.version, so a bin copy must not report a different one.
     return entries.map(entry => entry.name.toLowerCase() === "pg0.exe" ? { ...entry, version: state().pg0.version } : entry)
+      .filter(entry => !appBinaries.has(entry.name.toLowerCase().replace(/\.exe$/, "")))
       .filter(entry => `${entry.name} ${entry.version ?? ""}`.toLowerCase().includes(search().toLowerCase()));
   });
   const isResolvedMise = (name: string) => name.toLowerCase() === "mise.exe" && !state().mise.bin.some(entry => entry.name.toLowerCase() === "mise.exe");
