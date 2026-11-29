@@ -791,6 +791,9 @@ const AppTerminal = (props: {
   onReady: (term: import("@xterm/xterm").Terminal | undefined) => void;
 }) => {
   let host!: HTMLDivElement;
+  // xterm only takes keystrokes while its hidden textarea has focus, so the pane
+  // keeps a handle it can focus again after the shell prints.
+  let live: import("@xterm/xterm").Terminal | undefined;
   onMount(async () => {
     const [{ Terminal }, { FitAddon }] = await Promise.all([
       import("@xterm/xterm"),
@@ -803,7 +806,7 @@ const AppTerminal = (props: {
       cursorBlink: true,
       scrollback: 5000,
       theme: {
-        background: "#0c0c0c",
+        background: "#000000",
         foreground: "#d7d7d7",
         cursor: "#d0aa61",
         selectionBackground: "#2f2a1e",
@@ -812,8 +815,10 @@ const AppTerminal = (props: {
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    live = term;
     fit.fit();
     props.onReady(term);
+    term.focus();
     term.onData(data => { if (!mockMode()) void api.writeAppTerminal(props.id, data); });
     const offOutput = await api.onTerminalOutput(({ app_id, data }) => {
       if (app_id === props.id) term.write(data);
@@ -839,7 +844,7 @@ const AppTerminal = (props: {
       if (!mockMode()) void api.closeAppTerminal(props.id);
     });
   });
-  return <div class="terminal" ref={host} />;
+  return <div class="terminal" ref={host} onClick={() => live?.focus()} />;
 };
 
 const AppMainPage = (props: {
