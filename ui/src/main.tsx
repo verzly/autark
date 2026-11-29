@@ -6,7 +6,7 @@ import { api, mockMode } from "./bridge";
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
 const upstreamInFlight = new Set<string>();
 function compareVersions(left: string, right: string) {
-  const parts = (value: string) => value.replace(/^[vV]/, "").replace(/^[^\d]*/, "").split(/[.+-]/).map(part => /^\d+$/.test(part) ? Number(part) : part.toLowerCase());
+  const parts = (value: string) => value.replace(/\+.*/, "").replace(/^[vV]/, "").replace(/^[^\d]*/, "").split(/[.+-]/).map(part => /^\d+$/.test(part) ? Number(part) : part.toLowerCase());
   const a = parts(left), b = parts(right);
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     const x = a[i] ?? 0, y = b[i] ?? 0;
@@ -27,17 +27,20 @@ async function fetchUpstream(upstream: string): Promise<string | null> {
     return typeof version === "string" ? version : null;
   } catch { return null; }
 }
-function resolvedUpstreamVersion(app: AppState): string | null {
-  const npmUpstream = app.upstream?.startsWith("npm:") ? app.upstream : null;
-  return npmUpstream ? upstreamVersions()[app.id] ?? null : app.latest_upstream;
-}
-function upstreamNewer(app: AppState) {
-  if (!app.version_app) return false;
+function ensureUpstream(app: AppState) {
   const npmUpstream = app.upstream?.startsWith("npm:") ? app.upstream : null;
   if (npmUpstream && !(app.id in upstreamVersions()) && !upstreamInFlight.has(app.id)) {
     upstreamInFlight.add(app.id);
     void fetchUpstream(npmUpstream).then(version => setUpstreamVersions(versions => ({ ...versions, [app.id]: version }))).finally(() => upstreamInFlight.delete(app.id));
   }
+}
+function resolvedUpstreamVersion(app: AppState): string | null {
+  ensureUpstream(app);
+  const npmUpstream = app.upstream?.startsWith("npm:") ? app.upstream : null;
+  return npmUpstream ? upstreamVersions()[app.id] ?? null : app.latest_upstream;
+}
+function upstreamNewer(app: AppState) {
+  if (!app.version_app) return false;
   const latest = resolvedUpstreamVersion(app);
   // version_check may append detail after " | "; compare the version alone.
   const installed = app.version_app.split(/\s*\|\s*/)[0];
@@ -60,6 +63,8 @@ const sentence = (text: string) => text ? text[0].toUpperCase() + text.slice(1) 
 const hue = (id: string) => { let h = 0; for (const c of id) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h) % 360; };
 const duration = (s: number) => `${Math.floor(s / 60)}m ${String(Math.floor(s % 60)).padStart(2, "0")}s`;
 const calver = (version: string | null) => version ? version.match(/^\d+\.\d+\.\d+/)?.[0] ?? version : "version unknown";
+// Build metadata ("+sha") is noise in a version label; keep it in the tooltip.
+const shortVersion = (version: string | null) => version?.split("+")[0] ?? null;
 // Rolling window: the oldest line drops when the cap is reached, the rest stay put.
 const LOG_LINES = 500;
 const AUTARK_TAB = "__autark__";
@@ -98,6 +103,7 @@ export default function App() {
   const [appSettingsTab, setAppSettingsTab] = createSignal("General");
   const [localAppsConfirm, setLocalAppsConfirm] = createSignal(false);
   const [binRemoveConfirm, setBinRemoveConfirm] = createSignal<string | null>(null);
+  const [pg0RemoveConfirm, setPg0RemoveConfirm] = createSignal(false);
   const [wizardStep, setWizardStep] = createSignal(1);
   const [resetConfirm, setResetConfirm] = createSignal(false);
   const [resetText, setResetText] = createSignal("");
@@ -106,7 +112,7 @@ export default function App() {
     const mise = state().mise;
     const entries = mise.bin.slice();
     const hasLocalMise = entries.some(entry => entry.name.toLowerCase() === "mise.exe");
-    if (!hasLocalMise) entries.unshift({ name: "mise.exe", path: "", version: null, size: 0 });
+    if (!hasLocalMise) entries.unshift({ name: "mise.exe", path: mise.path ?? "", version: mise.version, size: 0 });
     // git lives in Autark's mise installs, not in bin, so its card is added here.
     if (!entries.some(entry => entry.name.toLowerCase() === "git.exe")) entries.push({ name: "git.exe", path: state().git.path ?? "", version: state().git.version, size: 0 });
     // pg0 ships inside an app Python environment until it is copied into Autark bin.
@@ -119,6 +125,7 @@ export default function App() {
   });
   const isResolvedMise = (name: string) => name.toLowerCase() === "mise.exe" && !state().mise.bin.some(entry => entry.name.toLowerCase() === "mise.exe");
   const [marketFilter, setMarketFilter] = createSignal<"builtin" | "marketplace" | "local">("marketplace");
+  const [detailApp, setDetailApp] = createSignal<AppState | null>(null);
   const [clock, setClock] = createSignal(Date.now() / 1000);
   let dialogInput: HTMLInputElement | undefined;
   let output: HTMLDivElement | undefined;
@@ -135,11 +142,16 @@ export default function App() {
   const available = createMemo(() => state().apps.filter(a => `${a.name} ${a.description} ${a.id}`.toLowerCase().includes(search().toLowerCase())));
   const marketplaceApps = createMemo(() => state().apps.filter(a => (marketFilter() === "local" ? a.local : !a.local) && `${a.name} ${a.description} ${a.id}`.toLowerCase().includes(search().toLowerCase())));
   const showChooser = () => { setSettingsOpen(false); setActive(null); setChooser(true); setSearch(""); setSelected(0); };
-  const hideChooser = () => { setChooser(false); setAutarkTab(true); setActive(AUTARK_TAB); setSearch(""); setSelected(0); };
+  const hideChooser = () => { setChooser(false); setAutarkTab(true); setActive(AUTARK_TAB); setSearch(""); setSelected(0); setDetailApp(null); };
 
   onMount(() => {
     let offState: (() => void) | undefined, offLog: (() => void) | undefined, offFocus: (() => void) | undefined;
-    if (!mockMode()) api.getState().then(s => { setState(s); setActive(s.settings.active_tab ?? AUTARK_TAB); }).catch(e => setRequestError(errText(e)));
+    if (!mockMode()) api.getState().then(s => {
+      setState(s); setActive(s.settings.active_tab ?? AUTARK_TAB);
+      // New recipes should land without pressing Reload; the refresh only moves
+      // the marketplace clone, running apps and their user data are untouched.
+      if (s.settings.wizard_complete && s.marketplace.exists) void api.refreshMarketplace().catch(() => {});
+    }).catch(e => setRequestError(errText(e)));
     api.onState(s => { setState(s); setRequestError(""); }).then(f => offState = f);
     api.onFocus(id => { if (!id) return; setSettingsOpen(false); setAppSettingsOpen(null); setChooser(false); setActive(id); }).then(f => offFocus = f);
     api.onLog(({ app_id, line }) => setBuffers(prev => {
@@ -551,6 +563,8 @@ export default function App() {
     if (what === "minimize") await w.minimize(); else if (what === "maximize") await w.toggleMaximize(); else await w.close();
   };
   const chooserKeys = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && detailApp()) { setDetailApp(null); return; }
+    if (detailApp()) return;
     if (e.key === "Escape") { hideChooser(); setMiseScreen(false); }
     if (e.key === "ArrowDown") { e.preventDefault(); setSelected(i => Math.min(i + 1, available().length - 1)); }
     if (e.key === "ArrowUp") { e.preventDefault(); setSelected(i => Math.max(i - 1, 0)); }
@@ -572,8 +586,18 @@ export default function App() {
     });
   };
 
+  // Setup is required until mise, bin and git are all available. A finished
+  // wizard still reopens at the first tool that went missing.
+  const setupStep = () => {
+    if (!state().settings.wizard_complete) return wizardStep();
+    if (!state().mise.available) return 3;
+    if (!state().bin.available) return 4;
+    if (!state().git.installed && !state().git.external) return 5;
+    return 0;
+  };
+  const setupRequired = () => setupStep() !== 0;
   // One pane at a time: intro, then folder, then mise, then bin. A reopened mise screen wins.
-  const pane = () => state().settings.wizard_complete || miseScreen() ? misePane() : wizardStep() === 1 ? introPane() : wizardStep() === 2 ? folderPane() : wizardStep() === 3 ? misePane() : wizardStep() === 4 ? binPane() : gitPane();
+  const pane = () => miseScreen() ? misePane() : setupStep() === 1 ? introPane() : setupStep() === 2 ? folderPane() : setupStep() === 3 ? misePane() : setupStep() === 4 ? binPane() : gitPane();
   const introPane = () => (
     <>
       <div class="empty-mark" aria-hidden="true">autark</div>
@@ -750,9 +774,8 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     <section class="app-view">
       <div class="app-header"><div class="app-title"><span class="badge large" style={props.badge.hue ? { "--hue": props.badge.hue() } : undefined}><Show when={props.badge.src()} fallback={props.badge.fallback()}>{src => <img src={src()} alt="" />}</Show></span><div><h1>{props.name()}</h1><div class="version-line">
         {props.version.type === "builtin" ? <>version {props.version.version() ?? "unknown"} · {props.version.ownership()}</> : <>
-          {props.version.appVersion() ? `app ${props.version.appVersion()}` : "app version unknown"} · {props.version.local() ? "local" : `recipe ${props.version.recipeVersion() ?? "not installed"}`}
-          <Show when={!props.version.local() && props.version.updateAvailable()}> · latest recipe {props.version.latestRecipeVersion() ?? "unknown"} <Show when={!props.version.newerUpstream()}><span class="update-pill">update</span></Show></Show>
-          <Show when={!props.version.local() && props.version.newerUpstream()}> · upstream release {props.version.upstreamVersion()}</Show>
+          {props.version.appVersion() ? <>app <span title={props.version.appVersion() ?? undefined}>{shortVersion(props.version.appVersion())}</span></> : "app version unknown"} · {props.version.local() ? "local" : <>latest {shortVersion(props.version.upstreamVersion()) ?? "unknown"} · recipe {props.version.recipeVersion() ?? "not installed"}</>}
+          <Show when={!props.version.local() && (props.version.updateAvailable() || props.version.newerUpstream())}> · <span class="update-pill">update</span></Show>
           <Show when={props.version.preview()}>{preview => <> · <span class="preview-pill">preview ({preview()})</span></>}</Show>
         </>}
       </div></div></div>
@@ -780,16 +803,16 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </Show>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
         <button title={props.metadata.root() + "\\apps\\" + props.metadata.id()} onClick={props.metadata.revealPath}>{`${props.metadata.root()}\\apps\\${props.metadata.id()}`}</button>
-        <span>{props.metadata.appVersion() ? `app ${props.metadata.appVersion()}` : "app version unknown"} {props.metadata.updateAvailable() ? `latest ${props.metadata.latestVersion() ?? "unknown"}` : "latest"}<button class="check-button" title="Check the marketplace for a newer version" onClick={props.metadata.checkUpdates}>(check)</button></span>
-        <Show when={props.metadata.upstreamVersion()}>{upstream => <span>upstream {upstream()}</span>}</Show>
-        <span>{props.metadata.local() ? "local" : `recipe ${props.metadata.recipeVersion() ?? "not installed"} ${props.metadata.updateAvailable() ? `latest ${props.metadata.latestVersion() ?? "unknown"}` : "latest"}`}{props.metadata.local() ? null : <button class="check-button" title="Check the marketplace for a newer version" onClick={props.metadata.checkUpdates}>(check)</button>}</span>
+        <span>{props.metadata.appVersion() ? <>app <span title={props.metadata.appVersion() ?? undefined}>{shortVersion(props.metadata.appVersion())}</span></> : "app version unknown"}</span>
+        <Show when={!props.metadata.local()}><span>latest {shortVersion(props.metadata.upstreamVersion()) ?? "unknown"}</span></Show>
+        <span>{props.metadata.local() ? "local" : <>recipe {props.metadata.recipeVersion() ?? "not installed"}<Show when={props.metadata.updateAvailable()}> → {props.metadata.latestVersion() ?? "unknown"}</Show></>}{props.metadata.local() ? null : <button class="check-button" title="Check the marketplace for a newer version" onClick={props.metadata.checkUpdates}>(check)</button>}</span>
         <code>{props.metadata.id()}</code>
       </>}</footer>
     </section>
   );
   return <div class={`app ${state().settings.animations ? "" : "no-animation"}`}>
     <header class="chrome" data-tauri-drag-region>
-      <Show when={state().mise.available && state().settings.wizard_complete && !miseScreen()}>
+      <Show when={!setupRequired() && !miseScreen()}>
       <button class={`gear ${settingsOpen() ? "selected" : ""}`} aria-label="Settings" aria-pressed={settingsOpen()} onClick={() => {
         if (!settingsOpen()) {
           setSettingsReturn(active());
@@ -864,7 +887,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </div>;
     }}</Show>
     <main class="card">
-      <Show when={!state().settings.wizard_complete || !state().mise.available || miseScreen()} fallback={<>
+      <Show when={setupRequired() || miseScreen()} fallback={<>
       <Show when={settingsOpen()}><section class="settings-view">
         <button class="back-button" onClick={() => { const target = settingsReturn() ?? AUTARK_TAB; setSettingsOpen(false); setActive(target); setChooser(false); setAppSettingsOpen(null); }}>← back to homepage</button>
         <div class="view-heading"><div><span class="eyebrow">AUTARK</span><h1>Settings</h1></div></div>
@@ -918,7 +941,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
         <section class="setting-row"><div><h2>Updates</h2><p>Check marketplace versions manually.</p></div><button class="button" disabled={state().busy} onClick={() => mockMode() ? undefined : void run(() => api.checkUpdates())}>Check for updates</button></section>
         <section class="updates"><h2>Update all</h2><p>Running apps stop during updates and cannot be used until each update finishes.</p>
           <div class="update-table">
-            <For each={state().apps.filter(a => a.installed)}>{a => <article class="update-app"><h3>{a.name}<Show when={a.preview}>{(preview) => <> <span class="preview-pill">preview ({preview()})</span></>}</Show></h3><div class="update-details"><span>App version <b>{a.version_app ?? "unknown"}</b></span><span>Installed <b>{a.version_installed ?? "not installed"}</b></span><span>Marketplace <b>{a.version_latest ?? "unknown"}</b></span><span>State <b>{a.phase}</b></span></div></article>}</For>
+            <For each={state().apps.filter(a => a.installed)}>{a => <article class="update-app"><h3>{a.name}<Show when={a.preview}>{(preview) => <> <span class="preview-pill">preview ({preview()})</span></>}</Show></h3><div class="update-details"><span>Installed version <b title={a.version_app ?? undefined}>{shortVersion(a.version_app) ?? "unknown"}</b></span><span>Latest version <b>{shortVersion(resolvedUpstreamVersion(a)) ?? "unknown"}</b></span><span>Recipe <b>{a.version_installed ?? "not installed"}</b><Show when={a.update_available}> → <b>{a.version_latest ?? "unknown"}</b></Show></span><span>State <b>{a.phase}</b></span></div></article>}</For>
           </div>
           <Show when={!allConfirm()}><button class="button primary" disabled={state().busy || !state().apps.some(a => a.installed && a.update_available)} onClick={() => setAllConfirm(true)}>Update all</button></Show>
           <Show when={allConfirm()}><div class="confirm-strip"><span>Update every installed app now?</span><button class="button" onClick={() => setAllConfirm(false)}>Cancel</button><button class="button primary" disabled={state().busy} onClick={doUpdateAll}>Confirm</button></div></Show>
@@ -951,13 +974,13 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                <Show when={marketplaceApps().length} fallback={<div class="marketplace-load">No apps match your search.</div>}>
                  <div class="marketplace-grid" role="list" aria-label="Marketplace apps"><For each={marketplaceApps()}>{(a, i) => {
                    const opened = () => openIds().includes(a.id);
-                   return <article role="listitem" class={`market-card ${selected() === i() ? "market-selected" : ""}`} onMouseEnter={() => setSelected(i())}>
+                   return <article role="listitem" tabIndex={0} class={`market-card ${selected() === i() ? "market-selected" : ""}`} onClick={() => setDetailApp(a)} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailApp(a); } }} onMouseEnter={() => setSelected(i())}>
                       <div class="market-card-head"><span class="badge large" style={{ "--hue": hue(a.id) }}><Show when={a.icon_data} fallback={a.id[0]?.toUpperCase()}>{src => <img src={src()} alt="" />}</Show></span><div><h2>{a.name}</h2><code>{a.id}</code></div></div>
-                      <p class="market-description">{a.description}</p><div class="market-versions"><span>Installed <b>{a.version_installed ?? "not installed"}</b><Show when={a.preview}>{preview => <> <span class="preview-pill">preview ({preview()})</span></>}</Show></span><span>Marketplace <b>{a.local ? "local" : a.version_latest ?? "unknown"}</b></span></div>
+                      <p class="market-description">{a.description}</p><div class="market-versions"><span>Installed <b title={a.version_app ?? undefined}>{shortVersion(a.version_app) ?? "not installed"}</b><Show when={a.preview}>{preview => <> <span class="preview-pill">preview ({preview()})</span></>}</Show></span><span>Latest <b title={a.local ? undefined : resolvedUpstreamVersion(a) ?? undefined}>{a.local ? "local" : shortVersion(resolvedUpstreamVersion(a)) ?? "unknown"}</b></span><Show when={!a.local}><span>Recipe <b title={a.version_latest ?? undefined}>{a.version_latest ?? "unknown"}</b></span></Show></div>
                      <div class="market-requirements"><Show when={a.requirements.disk_gb != null}><span>{a.requirements.disk_gb} GB disk</span></Show><Show when={a.requirements.webview2}><span>WebView2</span></Show></div>
-                     <div class="market-links"><Show when={a.license}><span>{a.license}</span></Show><Show when={a.homepage}><button onClick={() => openUrl(a.homepage!)}>Homepage ↗</button></Show></div>
-                      <Show when={a.installed} fallback={<div class="market-actions"><button class="button market-view-action" disabled={working(a.phase)} onClick={() => openApp(a.id)}>View</button><button class="button primary market-action" disabled={working(a.phase)} aria-label={`Install ${a.name}`} title="Install" onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></div>}>
-                       <div class="market-actions"><Show when={a.local}><button class="button market-view-action" disabled={busy()} onClick={() => replaceLocalApp(a)}>Edit</button></Show><Show when={!a.local && (a.update_available || upstreamNewer(a) || a.source_reinstall_required)}><button class="icon-button update-button" disabled={working(a.phase)} aria-label={a.source_reinstall_required ? `Reinstall ${a.name} to apply selected source` : `Update ${a.name}`} title={a.source_reinstall_required ? "Reinstall required to apply selected source" : "Update"} onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></Show><button class={`button market-action icon-only ${opened() ? "opened-action" : "primary"}`} disabled={!opened() && working(a.phase)} aria-label={opened() ? `Show ${a.name}` : `Open ${a.name}`} title={opened() ? "Show window" : "Open"} onClick={() => opened() ? openApp(a.id) : activateMarketplaceApp(a)}><Icon name="eye" /></button></div>
+                     <div class="market-links" onClick={e => e.stopPropagation()}><Show when={a.license}><span>{a.license}</span></Show><Show when={a.homepage}><button onClick={() => openUrl(a.homepage!)}>Homepage ↗</button></Show></div>
+                      <Show when={a.installed} fallback={<div class="market-actions" onClick={e => e.stopPropagation()}><button class="button market-view-action" disabled={working(a.phase)} onClick={() => openApp(a.id)}>View</button><button class="button primary market-action" disabled={working(a.phase)} aria-label={`Install ${a.name}`} title="Install" onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></div>}>
+                       <div class="market-actions" onClick={e => e.stopPropagation()}><Show when={a.local}><button class="button market-view-action" disabled={busy()} onClick={() => replaceLocalApp(a)}>Edit</button></Show><Show when={!a.local && (a.update_available || upstreamNewer(a) || a.source_reinstall_required)}><button class="icon-button update-button" disabled={working(a.phase)} aria-label={a.source_reinstall_required ? `Reinstall ${a.name} to apply selected source` : `Update ${a.name}`} title={a.source_reinstall_required ? "Reinstall required to apply selected source" : "Update"} onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></Show><button class={`button market-action icon-only ${opened() ? "opened-action" : "primary"}`} disabled={!opened() && working(a.phase)} aria-label={opened() ? `Show ${a.name}` : `Open ${a.name}`} title={opened() ? "Show window" : "Open"} onClick={() => opened() ? openApp(a.id) : activateMarketplaceApp(a)}><Icon name="eye" /></button></div>
                      </Show>
                    </article>;
                  }}</For></div>
@@ -969,11 +992,11 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
             <Show when={marketplaceApps().length} fallback={<div class="marketplace-load">No local apps yet.</div>}>
              <div class="marketplace-grid" role="list" aria-label="Local apps"><For each={marketplaceApps()}>{(a, i) => {
                const opened = () => openIds().includes(a.id);
-               return <article role="listitem" class={`market-card ${selected() === i() ? "market-selected" : ""}`} onMouseEnter={() => setSelected(i())}>
+               return <article role="listitem" tabIndex={0} class={`market-card ${selected() === i() ? "market-selected" : ""}`} onMouseEnter={() => setSelected(i())} onClick={() => setDetailApp(a)} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setDetailApp(a); } }}>
                   <div class="market-card-head"><span class="badge large" style={{ "--hue": hue(a.id) }}><Show when={a.icon_data} fallback={a.id[0]?.toUpperCase()}>{src => <img src={src()} alt="" />}</Show></span><div><h2>{a.name}</h2><code>{a.id}</code></div><span class="local-tag">local</span></div>
-                  <p class="market-description">{a.description}</p><div class="market-versions"><span>Installed <b>{a.version_installed ?? "not installed"}</b></span><span>Marketplace <b>local</b></span></div>
-                 <div class="market-links"><Show when={a.license}><span>{a.license}</span></Show><Show when={a.homepage}><button onClick={() => openUrl(a.homepage!)}>Homepage ↗</button></Show></div>
-                 <div class="market-actions"><button class="button market-view-action" disabled={working(a.phase)} onClick={() => replaceLocalApp(a)}>Edit</button>
+                  <p class="market-description">{a.description}</p><div class="market-versions"><span>Installed <b title={a.version_app ?? undefined}>{shortVersion(a.version_app) ?? "not installed"}</b></span><span>Latest <b>local</b></span></div>
+                 <div class="market-links" onClick={e => e.stopPropagation()}><Show when={a.license}><span>{a.license}</span></Show><Show when={a.homepage}><button onClick={() => openUrl(a.homepage!)}>Homepage ↗</button></Show></div>
+                 <div class="market-actions" onClick={e => e.stopPropagation()}><button class="button market-view-action" disabled={working(a.phase)} onClick={() => replaceLocalApp(a)}>Edit</button>
                    <Show when={a.installed} fallback={<button class="button primary market-action" disabled={working(a.phase)} onClick={() => installMarketplaceApp(a)}>Install</button>}>
                      <button class={`button market-action icon-only ${opened() ? "opened-action" : "primary"}`} disabled={!opened() && working(a.phase)} aria-label={opened() ? `Show ${a.name}` : `Open ${a.name}`} title={opened() ? "Show window" : "Open"} onClick={() => opened() ? openApp(a.id) : activateMarketplaceApp(a)}><Icon name="eye" /></button>
                    </Show>
@@ -1008,7 +1031,12 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                       <Show when={byBin}><button class="button primary market-action" disabled={busy()} title={`Run bin update ${title.toLowerCase()}`} onClick={() => { openBuiltin(entry.name); void run(() => api.updateBin(title)); }}>Update</button></Show>
                       <Show when={isGit}><Show when={git.installed} fallback={<button class="button primary market-action" disabled={busy() || !state().mise.available} onClick={() => { openBuiltin(entry.name); void run(() => api.installGit()); }}>Install</button>}><button class="button primary market-action" disabled={busy()} onClick={() => { openBuiltin(entry.name); void run(() => api.updateGit()); }}>Update</button></Show></Show>
                       <Show when={isPg0}><Show when={state().pg0.available} fallback={<button class="button primary market-action" disabled={busy()} title="Install pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(false)); }}>Install</button>}><button class="button primary market-action" disabled={busy()} title="Install the latest pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(true)); }}>Update</button></Show></Show>
-                      <Show when={!systemMise && !isGit && !isPg0}>
+                      <Show when={isPg0 && state().pg0.available}>
+                        <Show when={pg0RemoveConfirm()} fallback={<button class="button market-view-action" disabled={busy()} onClick={() => setPg0RemoveConfirm(true)}>Uninstall</button>}>
+                          <div class="confirm-strip"><span>Remove pg0 from Autark?</span><button class="button" onClick={() => setPg0RemoveConfirm(false)}>Cancel</button><button class="button" disabled={busy()} onClick={() => { setPg0RemoveConfirm(false); void run(() => api.uninstallPg0()); }}>Uninstall</button></div>
+                        </Show>
+                      </Show>
+                      <Show when={!systemMise && !isGit && !isPg0 && !isBin}>
                         <Show when={binRemoveConfirm() !== entry.name}><button class="button market-view-action" onClick={() => setBinRemoveConfirm(entry.name)}>Remove</button></Show>
                         <Show when={binRemoveConfirm() === entry.name}><div class="confirm-strip"><span>Remove {entry.name} from Autark's bin folder?</span><button class="button" onClick={() => setBinRemoveConfirm(null)}>Cancel</button><button class="button" disabled={busy()} onClick={() => { setBinRemoveConfirm(null); void run(() => api.removeBinEntry(entry.name)); }}>Remove</button></div></Show>
                       </Show>
@@ -1021,11 +1049,62 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
             </section>
           </Show>
        </section></Show>
+      <Show when={detailApp()}>{app => {
+        const opened = () => openIds().includes(app().id);
+        const close = () => setDetailApp(null);
+        return (
+        <div class="backdrop" tabIndex={-1} onKeyDown={e => { if (e.key === "Escape") close(); }} onClick={e => { if (e.target === e.currentTarget) close(); }}>
+          <div class="dialog market-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="market-detail-title">
+            <div class="dialog-title">
+              <div class="market-detail-heading">
+                <span class="badge large" style={{ "--hue": hue(app().id) }}><Show when={app().icon_data} fallback={app().id[0]?.toUpperCase()}>{src => <img src={src()} alt="" />}</Show></span>
+                <div><span class="eyebrow">APP DETAILS</span><h2 id="market-detail-title">{app().name}</h2><code>{app().id}</code></div>
+              </div>
+              <button class="icon-button" aria-label="Close app details" onClick={close}><Icon name="close" /></button>
+            </div>
+            <div class="market-detail-body">
+              <p class="market-description-full">{app().description}</p>
+              <div class="market-detail-grid">
+                <section>
+                  <h3>Versions</h3>
+                  <dl class="market-detail-list">
+                    <div><dt>Installed</dt><dd class="mono" title={app().version_app ?? undefined}>{app().version_app ?? "not installed"}</dd></div>
+                    <div><dt>Latest</dt><dd class="mono" title={app().local ? undefined : resolvedUpstreamVersion(app()) ?? undefined}>{app().local ? "local" : resolvedUpstreamVersion(app()) ?? "unknown"}</dd></div>
+                    <Show when={!app().local}><div><dt>Recipe</dt><dd class="mono">{app().version_latest ?? "unknown"}</dd></div></Show>
+                    <Show when={app().preview}>{preview => <div><dt>Preview</dt><dd class="mono">{preview()}</dd></div>}</Show>
+                  </dl>
+                </section>
+                <section>
+                  <h3>Links</h3>
+                  <dl class="market-detail-list">
+                    <div><dt>License</dt><dd>{app().license ?? "unknown"}</dd></div>
+                    <div><dt>Homepage</dt><dd>{app().homepage ? <button class="inline-link" onClick={() => openUrl(app().homepage!)}>{app().homepage}</button> : "unknown"}</dd></div>
+                  </dl>
+                </section>
+              </div>
+              <Show when={app().requirements.disk_gb != null || app().requirements.webview2}>
+                <div class="market-detail-requirements">
+                  <Show when={app().requirements.disk_gb != null}><span>{app().requirements.disk_gb} GB disk</span></Show>
+                  <Show when={app().requirements.webview2}><span>WebView2</span></Show>
+                </div>
+              </Show>
+              <div class="market-detail-actions">
+                <Show when={app().installed} fallback={<><button class="button market-view-action" disabled={working(app().phase)} onClick={() => { close(); openApp(app().id); }}>View</button><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="download" /> Install</button></>}>
+                  <Show when={app().local}><button class="button market-view-action" disabled={busy()} onClick={() => { close(); replaceLocalApp(app()); }}>Edit</button></Show>
+                  <Show when={!app().local && (app().update_available || upstreamNewer(app()) || app().source_reinstall_required)}><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="download" /> Update</button></Show>
+                  <button class="button primary" disabled={!opened() && working(app().phase)} onClick={() => { close(); opened() ? openApp(app().id) : activateMarketplaceApp(app()); }}><Icon name="eye" /> {opened() ? "Show" : "Open"}</button>
+                </Show>
+              </div>
+            </div>
+          </div>
+        </div>
+        );
+      }}</Show>
       <Show when={!chooser() && !settingsOpen() && isBuiltin(active())}>
           <Show when={builtinSettings()}>
           <AppSettingsPage name={() => builtinName(active())} targetId={() => active() ?? ""} backLabel={() => `← back to ${builtinName(active())} app`} onBack={() => setBuiltinSettings(false)} tabs={() => ["General"]} currentTab={builtinSettingsTab} onTab={setBuiltinSettingsTab} tabLabel={tab => tab} fields={() => []}
             reinstall={{ description: "Reinstall this tool for Autark.", applicable: () => ["git.exe", "pg0.exe", "mise.exe"].includes(active()?.toLowerCase() ?? "") && builtinInstalled(active()), disabled: () => busy(), onConfirm: () => { const id = active()?.toLowerCase(); setBuiltinSettings(false); if (id === "pg0.exe") { openBuiltin("pg0.exe"); void run(() => api.installPg0(true)); } else if (id === "git.exe") { void run(() => api.updateGit()); } else { void run(() => api.updateMise()); } } }}
-            uninstall={{ description: "", applicable: () => builtinInstalled(active()), unavailableReason: () => active()?.toLowerCase() === "git.exe" ? "Autark needs git for marketplace updates." : active()?.toLowerCase() === "pg0.exe" && state().pg0.used_by.length > 0 ? `Uninstall these apps before removing pg0: ${state().pg0.used_by.join(", ")}.` : undefined, disabled: () => busy() || active()?.toLowerCase() === "git.exe" || active()?.toLowerCase() === "mise.exe" && !localInstalled() || active()?.toLowerCase() === "pg0.exe" && state().pg0.used_by.length > 0, onConfirm: () => { const id = active(); if (!id) return; setBuiltinSettings(false); void run(() => id.toLowerCase() === "pg0.exe" ? api.uninstallPg0() : api.removeBinEntry(id)); } }} />
+            uninstall={{ description: "", applicable: () => builtinInstalled(active()), unavailableReason: () => active()?.toLowerCase() === "git.exe" ? "Autark needs git for marketplace updates." : active()?.toLowerCase() === "bin.exe" ? "Autark needs bin to install marketplace app tools." : active()?.toLowerCase() === "pg0.exe" && state().pg0.used_by.length > 0 ? `Uninstall these apps before removing pg0: ${state().pg0.used_by.join(", ")}.` : undefined, disabled: () => busy() || active()?.toLowerCase() === "git.exe" || active()?.toLowerCase() === "bin.exe" || active()?.toLowerCase() === "mise.exe" && !localInstalled() || active()?.toLowerCase() === "pg0.exe" && state().pg0.used_by.length > 0, onConfirm: () => { const id = active(); if (!id) return; setBuiltinSettings(false); void run(() => id.toLowerCase() === "pg0.exe" ? api.uninstallPg0() : api.removeBinEntry(id)); } }} />
         </Show>
         <Show when={!builtinSettings()}>
           <AppMainPage id={() => active() ?? ""} name={() => builtinName(active())}
@@ -1104,7 +1183,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
             </>}
             fields={() => currentTab(a()) === PREVIEW_TAB ? [] : tabFields(a(), currentTab(a()))}
             renderField={field => <SettingField app={a()} field={field} value={draftValue(a(), field.key)} settings={drafts()[a().id] ?? a().settings} lock={a().settings_locked.find(lock => lock.key === field.key)} setValue={value => setDraftValue(a(), field.key, value)} choose={() => void chooseFolder(a(), field)} />}
-            alternate={{ when: () => currentTab(a()) === PREVIEW_TAB, content: <section class="preference-section"><h2>Preview source</h2><Show when={state().settings.developer_mode} fallback={<><p class="settings-muted">Developer mode is off. Preview sources are hidden.</p><button class="button" onClick={() => { setAppSettingsOpen(null); setSettingsReturn(a().id); setSettingsOpen(true); setSettingsTab("Preview"); }}>Open settings</button></>}><p class="settings-muted">Load only this app's recipe from a branch or pull request. Every other app stays on the default branch. Leave empty for the default branch.</p><div class="field-control"><input class="search" aria-label="Branch or pull request for this app" placeholder="Default branch" value={sourceValue(a())} disabled={busyApp()} onInput={e => setSourceValue(a(), e.currentTarget.value)} /><button class="button" disabled={busyApp()} onClick={() => void applyAppSource(a())}>Apply</button><button class="icon-button" disabled={busyApp() || !a().preview} aria-label={`Refresh ${a().name} from its preview source`} title="Refresh the recipe from the current source" onClick={() => reloadAppSource(a())}><Icon name="reload" /></button></div><p class="settings-muted">Current source: {a().preview ? <span class="preview-pill">preview ({a().preview})</span> : "default branch"}</p><Show when={a().preview}><Show when={panel() !== "restore"}><button class="button" disabled={busyApp()} onClick={() => setPanel("restore")}>Restore to stable</button></Show><Show when={panel() === "restore"}><div class="inline-panel"><p>Reinstall this app from the marketplace's default branch? The preview build is replaced. Settings and user data are preserved.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={() => { setPanel(null); restoreApp(a()); }}>Restore</button></div></div></Show></Show></Show><footer class="metadata"><button title={state().settings.root + "\\apps\\" + a().id} onClick={() => reveal("app", a().id)}>{`${state().settings.root}\\apps\\${a().id}`}</button><span>{a().version_app ? `app ${a().version_app}` : "app version unknown"}</span><code>{a().id}</code></footer></section> }}
+            alternate={{ when: () => currentTab(a()) === PREVIEW_TAB, content: <section class="preference-section"><h2>Preview source</h2><Show when={state().settings.developer_mode} fallback={<><p class="settings-muted">Developer mode is off. Preview sources are hidden.</p><button class="button" onClick={() => { setAppSettingsOpen(null); setSettingsReturn(a().id); setSettingsOpen(true); setSettingsTab("Preview"); }}>Open settings</button></>}><p class="settings-muted">Load only this app's recipe from a branch or pull request. Every other app stays on the default branch. Leave empty for the default branch.</p><div class="field-control"><input class="search" aria-label="Branch or pull request for this app" placeholder="Default branch" value={sourceValue(a())} disabled={busyApp()} onInput={e => setSourceValue(a(), e.currentTarget.value)} /><button class="button" disabled={busyApp()} onClick={() => void applyAppSource(a())}>Apply</button><button class="icon-button" disabled={busyApp() || !a().preview} aria-label={`Refresh ${a().name} from its preview source`} title="Refresh the recipe from the current source" onClick={() => reloadAppSource(a())}><Icon name="reload" /></button></div><p class="settings-muted">Current source: {a().preview ? <span class="preview-pill">preview ({a().preview})</span> : "default branch"}</p><Show when={a().preview}><Show when={panel() !== "restore"}><button class="button" disabled={busyApp()} onClick={() => setPanel("restore")}>Restore to stable</button></Show><Show when={panel() === "restore"}><div class="inline-panel"><p>Reinstall this app from the marketplace's default branch? The preview build is replaced. Settings and user data are preserved.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={() => { setPanel(null); restoreApp(a()); }}>Restore</button></div></div></Show></Show></Show><footer class="metadata"><button title={state().settings.root + "\\apps\\" + a().id} onClick={() => reveal("app", a().id)}>{`${state().settings.root}\\apps\\${a().id}`}</button><span>{a().version_app ? <>app <span title={a().version_app ?? undefined}>{shortVersion(a().version_app)}</span></> : "app version unknown"}</span><code>{a().id}</code></footer></section> }}
             preferences={{ shortcut: { description: "A desktop shortcut that opens this app in Autark.", disabled: () => !a().installed, busy: () => busyApp() || shortcutBusy().includes(a().id), created: () => shortcutDone().includes(a().id), onCreate: () => { if (shortcutBusy().includes(a().id)) return; if (mockMode()) { setShortcutDone(ids => [...ids, a().id]); return; } setShortcutBusy(ids => [...ids, a().id]); void run(async () => { try { const next = await api.createShortcut(a().id); setShortcutDone(ids => ids.includes(a().id) ? ids : [...ids, a().id]); return next; } finally { setShortcutBusy(ids => ids.filter(x => x !== a().id)); } }); }, autostart: () => a().prefs.shortcut_autostart, setAutostart: value => setAppPref(a(), "shortcut_autostart", value), background: () => a().prefs.shortcut_background, setBackground: value => setAppPref(a(), "shortcut_background", value) }, startup: { checked: () => a().prefs.auto_start, onChange: value => setAppPref(a(), "auto_start", value) } }}
             reinstall={{ description: "Runs the full setup again with the current recipe. Settings and user data are preserved.", applicable: () => a().installed, disabled: () => busyApp() || !a().installed, onConfirm: () => { setPanel(null); action("reinstall", a()); } }}
             uninstall={{ description: "Remove this app from the launcher. User data and settings are preserved.", applicable: () => a().installed, disabled: () => busyApp() || !a().installed, onConfirm: () => { setPanel(null); action("remove", a()); } }} />
