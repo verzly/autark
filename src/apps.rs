@@ -440,7 +440,7 @@ pub struct MarketplaceInfo {
     pub refreshing: bool,
     pub last_refresh: Option<u64>,
     pub error: Option<ErrorInfo>,
-    /// The session's preview branch or pull request; empty means the default branch.
+    /// The catalogue channel the clone follows; empty means the default branch.
     pub source: String,
     #[serde(skip)]
     pub latest_versions: HashMap<String, String>,
@@ -514,11 +514,13 @@ impl Shared {
                 latest_versions: HashMap::new(),
             },
         };
-        // Preview sources are picked per app now; the shared clone always follows
-        // the default branch. A source left by an older build is dropped here.
+        // Preview sources are picked per app now; the shared clone follows the
+        // selected channel. A source left by an older build is dropped here.
         core.settings.marketplace_source.clear();
-        if !marketplace::applied_source(&root).is_empty() {
-            if let Err(error) = marketplace::sync(&root, "") {
+        let channel = core.settings.marketplace_channel.clone();
+        core.marketplace.source = channel.clone();
+        if marketplace::applied_source(&root) != channel {
+            if let Err(error) = marketplace::sync(&root, &channel) {
                 core.marketplace.error = Some(ErrorInfo::from_error(&error));
             }
         }
@@ -2129,6 +2131,75 @@ pub fn refresh_marketplace(app: &AppHandle, shared: &Arc<Shared>) -> Result<()> 
     result
 }
 
+/// Switches the shared clone to another catalogue channel and reloads the catalogue.
+pub fn set_marketplace_channel(
+    app: &AppHandle,
+    shared: &Arc<Shared>,
+    requested: &str,
+    acknowledge: bool,
+) -> Result<()> {
+    let channel = marketplace::channel(requested)?;
+    let (current, developer) = {
+        let core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+        (
+            core.settings.marketplace_channel.clone(),
+            core.settings.developer_mode,
+        )
+    };
+    if channel == current {
+        return Ok(());
+    }
+    // A preview catalogue can carry recipes that are not published yet, so leaving
+    // the default branch asks first unless developer mode was explicitly enabled.
+    if !channel.is_empty() && current.is_empty() && !developer && !acknowledge {
+        bail!("confirmation_required: enabling the preview catalogue needs confirmation");
+    }
+    reserve(shared, "", "marketplace")?;
+    let result = switch_channel_inner(app, shared, &channel);
+    release(shared, "");
+    emit_state(app, shared);
+    result
+}
+
+fn switch_channel_inner(app: &AppHandle, shared: &Shared, channel: &str) -> Result<()> {
+    let root = shared.root();
+    {
+        let mut core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+        core.marketplace.refreshing = true;
+        core.marketplace.error = None;
+    }
+    emit_state(app, shared);
+    let result = marketplace::sync(&root, channel);
+    let mut core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+    core.marketplace.refreshing = false;
+    match result {
+        Ok(message) => {
+            log(app, "marketplace", message);
+            core.settings.marketplace_channel = channel.to_string();
+            core.marketplace.source = channel.to_string();
+            core.settings.marketplace_last_refresh = Some(now());
+            let warnings = load_catalogue(&mut core);
+            for warning in warnings {
+                log(app, "marketplace", format!("manifest warning: {warning}"));
+            }
+            core.marketplace.error = None;
+            let _ = core.settings.save();
+        }
+        Err(error) => {
+            let info = ErrorInfo::from_error(&error);
+            log(
+                app,
+                "marketplace",
+                format!("channel change failed: {}", info.message),
+            );
+            core.marketplace.error = Some(info);
+        }
+    }
+    drop(core);
+    emit_state(app, shared);
+    Ok(())
+}
+
 /// Restoring is only meaningful for an installed app.
 pub fn restore_guard(shared: &Shared, id: &str) -> Result<()> {
     let installed = {
@@ -2147,13 +2218,17 @@ pub fn restore_guard(shared: &Shared, id: &str) -> Result<()> {
 
 fn refresh_inner(app: &AppHandle, shared: &Shared) -> Result<()> {
     let root = shared.root();
+    let channel = {
+        let core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+        core.settings.marketplace_channel.clone()
+    };
     {
         let mut core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
         core.marketplace.refreshing = true;
         core.marketplace.error = None;
     }
     emit_state(app, shared);
-    let result = marketplace::sync(&root, "");
+    let result = marketplace::sync(&root, &channel);
     let mut core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
     core.marketplace.refreshing = false;
     match result {
@@ -2163,6 +2238,7 @@ fn refresh_inner(app: &AppHandle, shared: &Shared) -> Result<()> {
             for warning in warnings {
                 log(app, "marketplace", format!("manifest warning: {warning}"));
             }
+            core.marketplace.source = channel;
             core.marketplace.last_refresh = Some(now());
             core.settings.marketplace_last_refresh = Some(now());
             core.marketplace.error = None;
@@ -2313,12 +2389,19 @@ fn refresh_app_source_inner(
     request: &str,
 ) -> Result<()> {
     let label = if request.is_empty() {
-        // The clone may be stale, and this branch reports success: fetch the default
-        // branch first so a remote recipe change is visible without a full reload.
-        marketplace::sync(root, "")?;
+        // The clone may be stale, and this branch reports success: fetch the active
+        // channel first so a remote recipe change is visible without a full reload.
+        let channel = shared
+            .core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .settings
+            .marketplace_channel
+            .clone();
+        marketplace::sync(root, &channel)?;
         let source_dir = marketplace::dir(root).join("apps").join(id);
         // Validate before the installed recipe is touched, so a broken recipe in the
-        // default branch cannot replace a working one.
+        // catalogue cannot replace a working one.
         let manifest = Manifest::load(&source_dir)
             .context("the default branch has no valid recipe for this app")?;
         fs::copy(source_dir.join("app.json"), app_dir.join("app.json"))?;
@@ -2340,7 +2423,7 @@ fn refresh_app_source_inner(
     drop(core);
     emit_state(app, shared);
     if label.is_empty() {
-        log(app, id, "recipe refreshed from the default branch".to_string());
+        log(app, id, "recipe refreshed from the active catalogue".to_string());
     } else {
         log(app, id, format!("recipe refreshed from preview {label}"));
     }

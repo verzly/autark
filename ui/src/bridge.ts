@@ -1,5 +1,5 @@
 export type Phase = "not_installed" | "installing" | "installed" | "starting" | "running" | "stopping" | "updating" | "removing" | "failed";
-export interface Settings { root: string; folder_name: string; force_local_mise: boolean; animations: boolean; open_tabs: string[]; active_tab: string | null; tray_enabled: boolean; start_with_windows: boolean; close_to_tray: boolean; experimental_local_apps: boolean; wizard_complete: boolean; terminal: string; developer_mode: boolean; force_terminal_operations: boolean }
+export interface Settings { root: string; folder_name: string; force_local_mise: boolean; animations: boolean; open_tabs: string[]; active_tab: string | null; tray_enabled: boolean; start_with_windows: boolean; close_to_tray: boolean; experimental_local_apps: boolean; wizard_complete: boolean; terminal: string; developer_mode: boolean; marketplace_channel: string; force_terminal_operations: boolean }
 export interface BinEntry { name: string; path: string; version: string | null; size: number }
 export interface DetectedMise { path: string; version: string | null }
 export interface MiseInfo { available: boolean; source: string; path: string | null; version: string | null; local_path: string; bin_path: string; bin_in_path: boolean; bin: BinEntry[]; detected: DetectedMise[]; force_local: boolean }
@@ -56,6 +56,7 @@ export const api = {
   closeTab: (app_id: string) => invoke<State>("close_tab", { app_id }),
   openAppTab: (app_id: string) => invoke<State>("open_app_tab", { app_id }),
   refreshMarketplace: () => invoke<State>("refresh_marketplace"),
+  setMarketplaceChannel: (channel: string, acknowledge: boolean) => invoke<State>("set_marketplace_channel", { channel, acknowledge }),
   refreshAppSource: (app_id: string, source?: string) => invoke<State>("refresh_app_source", { app_id, source: source ?? null }),
   migratePg0: (app_id: string, to_shared: boolean) => invoke<State>("migrate_pg0", { app_id, to_shared }),
   checkUpdates: () => invoke<State>("check_updates"),

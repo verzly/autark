@@ -51,6 +51,7 @@
 .settings-content{display:flex;flex:1 0 auto;flex-direction:column;gap:24px;padding-bottom:24px}.settings-about-description{margin:0;color:#aaa;font-size:12px;line-height:1.5}.settings-view .about,.app-settings-page .about{margin-top:auto;padding:4px 0}
 
 .market-filters{grid-column:1/-1;display:flex;align-items:center;gap:6px;margin:0 0 12px}
+.market-filters .channel-picker{display:flex;align-items:center;gap:6px;margin-left:auto}
 .market-filter{border:0;background:transparent;color:#8a8a8a;padding:5px 11px;border-radius:7px;font:inherit;font-size:12px;cursor:pointer}
 .market-filter:hover:not(:disabled){background:#1a1a1a;color:#ddd}
 .market-filter.active{background:#232323;color:#eee}

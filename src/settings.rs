@@ -25,6 +25,9 @@ pub struct Settings {
     pub marketplace_last_refresh: Option<u64>,
     /// The remembered marketplace branch or pull request; empty means the default branch.
     pub marketplace_source: String,
+    /// Which catalogue channel the shared clone follows: empty for the default
+    /// branch (stable), or `insider` and `dev`.
+    pub marketplace_channel: String,
     pub tray_enabled: bool,
     pub start_with_windows: bool,
     pub close_to_tray: bool,
@@ -66,6 +69,7 @@ impl Default for Settings {
             active_tab: None,
             marketplace_last_refresh: None,
             marketplace_source: String::new(),
+            marketplace_channel: String::new(),
             tray_enabled: false,
             start_with_windows: false,
             close_to_tray: false,

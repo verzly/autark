@@ -20,6 +20,12 @@ needs with `mise`, declares its settings, its setup steps and its launch command
   from the marketplace.
 - **Marketplace first.** `+` refreshes the marketplace clone, then lists every
   recipe it publishes. Nothing is bundled with Autark.
+- **Catalogue channels.** The marketplace view switches the clone between
+  `Stable` (the default branch), `Insider` and `Dev`. Insider and Dev carry
+  recipes that are not published yet, so production mode asks before switching
+  and marks the view with a `preview` pill; developer mode switches without
+  asking, and switching back to Stable is always free. The channels are promoted
+  in the marketplace repo, never branched here.
 - **Folder-local by construction.** Each app gets `<root>/apps/<id>` with its own
   `source/`, `user-data/`, `runtime/` and `mise.toml`. Autark clears the parent
   environment and passes only a small whitelist, so a stray `PYTHONHOME` or

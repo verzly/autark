@@ -516,6 +516,21 @@ export default function App() {
   const revealFile = (path: string) => { if (!mockMode()) void api.revealFile(path).catch(e => setRequestError(errText(e))); };
   const reveal = (target: "root" | "marketplace" | "app" | "settings", id?: string) => { if (!mockMode()) void api.revealPath(target, id).catch(e => setRequestError(errText(e))); };
   const refresh = () => mockMode() ? undefined : void run(() => api.refreshMarketplace());
+  const marketplaceChannel = () => state().settings.marketplace_channel || "stable";
+  const setChannel = (channel: string) => {
+    const target = channel === "stable" ? "" : channel;
+    if (target === (state().settings.marketplace_channel || "")) return;
+    // A preview catalogue can carry unpublished recipes; developer mode skips the warning.
+    if (target && !state().settings.marketplace_channel && !state().settings.developer_mode) {
+      const accepted = window.confirm("The Insider and Dev catalogues carry recipes that are not published yet. They can install or update apps with unfinished changes. Continue?");
+      if (!accepted) return;
+    }
+    if (mockMode()) {
+      setState(s => ({ ...s, settings: { ...s.settings, marketplace_channel: target }, marketplace: { ...s.marketplace, source: target } }));
+      return;
+    }
+    void run(() => api.setMarketplaceChannel(target, true));
+  };
   const doUpdateAll = () => {
     if (mockMode()) return;
     setAllConfirm(false); void run(() => api.updateAll(true));
@@ -966,7 +981,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </section></Show>
       <Show when={chooser()}><section class="marketplace-view" onKeyDown={chooserKeys}>
          <div class="marketplace-heading"><button class="back-button" onClick={hideChooser}>← back to homepage</button><div><span class="eyebrow">MARKETPLACE</span><h1>Add an app</h1></div><div class="marketplace-tools"><input ref={dialogInput} class="search" aria-label="Search marketplace apps" placeholder="Search apps..." value={search()} onInput={e => { setSearch(e.currentTarget.value); setSelected(0); }} /><Show when={marketFilter() === "marketplace"}><button class="button" disabled={state().busy || state().marketplace.refreshing} onClick={refresh}>{state().marketplace.refreshing ? "Refreshing..." : "Reload marketplace"}</button></Show><Show when={marketFilter() === "local" && state().settings.experimental_local_apps}><button class="button" disabled={busy()} onClick={addLocalApp}>Add local app</button></Show><Show when={state().marketplace.last_refresh && marketFilter() === "marketplace"}><small>Last refreshed {new Date(state().marketplace.last_refresh! * 1000).toLocaleString()}</small></Show></div></div>
-          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show></div>
+          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show><span class="channel-picker"><For each={[{ value: "stable", label: "Stable" }, { value: "insider", label: "Insider" }, { value: "dev", label: "Dev" }]}>{(entry) => <button class={`market-filter ${marketplaceChannel() === entry.value ? "active" : ""}`} aria-pressed={marketplaceChannel() === entry.value} disabled={state().marketplace.refreshing} title={entry.value === "stable" ? "Default catalogue" : `${entry.label} catalogue, not published`} onClick={() => setChannel(entry.value)}>{entry.label}</button>}</For><Show when={marketplaceChannel() !== "stable"}><span class="preview-pill">preview</span></Show></span></div>
 
           <Show when={marketFilter() === "marketplace"}>
            <Show when={state().marketplace.exists} fallback={<div class="marketplace-load"><p>Marketplace has not been loaded.</p><button class="button primary" disabled={state().marketplace.refreshing} onClick={refresh}>Load marketplace</button></div>}>
@@ -1308,7 +1323,7 @@ function SuggestionPicker(props: { field: AppSetting; value: string; onInsert: (
   });
   const line = (s: SettingSuggestion) => {
     const example = s.example ?? "";
-    const value = example && /[\s"']/.test(example) ? `"${example.replaceAll('"', '\\"')}"` : example;
+    const value = example && /[\s"']/.test(example) ? `"${example.replace(/"/g, '\\"')}"` : example;
     return `${s.name}=${value}`;
   };
   return (

@@ -87,6 +87,7 @@ Commands (`invoke`, snake_case args):
 | `close_tab` | `app_id` | `State` |
 | `open_app_tab` | `app_id` | `State` |
 | `refresh_marketplace` | — | `State` |
+| `set_marketplace_channel` | `channel: "" \| "insider" \| "dev"` (`"stable"` maps to `""`), `acknowledge: bool` | `State` |
 | `check_updates` | — | `State` |
 | `install_app` | `app_id`, `approve_effects: bool` | `State` |
 | `update_app` | `app_id`, `approve_effects: bool` | `State` |
@@ -189,6 +190,13 @@ interface State {
   the Install action.
 - Marketplace refresh is manual. Without a marketplace clone, `apps` is empty and the UI offers "Load
   marketplace" instead of a crash.
+- The catalogue follows one channel: `Stable` (the default branch), `Insider` or `Dev`. The choice is
+  remembered in `settings.json` as `marketplace_channel` and applied to the shared clone on start, on
+  refresh and before a recipe refresh. Switching channels refreshes the clone and reloads the catalogue;
+  `dev` and `insider` recipes may be unpublished, so production mode asks first (developer mode does not)
+  and the view shows a `preview` pill while a preview channel is active.
+- A catalogue channel is not a per-app preview source: previews stay per app, and a broken recipe in the
+  catalogue only removes that app from the list.
 - Local apps are never updated from the marketplace. Duplicate ids receive `-2`, `-3`, and later suffixes.
 - The `+` chooser lists installed apps first, then marketplace apps; a marketplace app that is not installed
   gets a tab with the Install action.

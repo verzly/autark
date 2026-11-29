@@ -224,6 +224,7 @@ async fn save_settings(
     settings.active_tab = current.active_tab.clone();
     settings.marketplace_last_refresh = current.marketplace_last_refresh;
     settings.marketplace_source = current.marketplace_source.clone();
+    settings.marketplace_channel = current.marketplace_channel.clone();
     settings.marketplace_notified_window = current.marketplace_notified_window;
     settings.wizard_complete |= current.wizard_complete;
     // The folder dialog returns the parent, so a new root means <picked>\<folder name>.
@@ -382,6 +383,25 @@ async fn refresh_marketplace(
         tauri::async_runtime::spawn_blocking(move || apps::refresh_marketplace(&handle, &task))
             .await
             .map_err(|error| CmdError::new("internal", error.to_string()))?;
+    joined?;
+    Ok(apps::wire(&inner))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn set_marketplace_channel(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    channel: String,
+    acknowledge: bool,
+) -> CmdResult<State> {
+    let inner = shared.inner().clone();
+    let task = inner.clone();
+    let handle = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        apps::set_marketplace_channel(&handle, &task, &channel, acknowledge)
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))?;
     joined?;
     Ok(apps::wire(&inner))
 }
@@ -911,6 +931,7 @@ fn main() {
             open_app_tab,
             close_tab,
             refresh_marketplace,
+            set_marketplace_channel,
             refresh_app_source,
             migrate_pg0,
             install_pg0,
