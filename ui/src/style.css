@@ -303,3 +303,6 @@ body.is-loading{overflow:hidden}
 .terminal-wrap .terminal{width:100%;height:100%}
 .terminal-wrap .xterm{padding:10px 12px;height:100%}
 .terminal-wrap .xterm-viewport{background:transparent!important}
+
+/* The terminal runs to the card edges instead of sitting inside its padding. */
+.card>.app-view>.output-section{margin-left:-34px;margin-right:-34px}
