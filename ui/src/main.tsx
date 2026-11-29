@@ -816,6 +816,9 @@ const AppTerminal = (props: {
     term.loadAddon(fit);
     term.open(host);
     live = term;
+    // The pane gets its size after the first frame; fitting sooner gives one row,
+    // which makes the shell wrap its whole screen away.
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
     fit.fit();
     props.onReady(term);
     term.focus();
@@ -828,7 +831,10 @@ const AppTerminal = (props: {
       if (app_id !== props.id) return;
       term.writeln(line.replace(/\$e\[/g, "\u001b["));
     });
-    if (!mockMode()) await api.openAppTerminal(props.id, term.cols, term.rows);
+    // A hidden pane reports no size, so the shell starts with a readable minimum.
+    const cols = Math.max(term.cols, 40);
+    const rows = Math.max(term.rows, 12);
+    if (!mockMode()) await api.openAppTerminal(props.id, cols, rows);
     const observer = new ResizeObserver(() => {
       fit.fit();
       if (mockMode()) return;
@@ -892,8 +898,9 @@ const AppMainPage = (props: {
         <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => { const selected = props.terminal?.()?.getSelection() ?? ""; if (selected) void run(() => navigator.clipboard.writeText(selected)); }}>Copy</button><button class="app-tab app-tab-clear" onClick={() => props.terminal?.()?.clear()}>Clear</button></Show>
       </div>
       <Show when={props.faq().length > 0 && appTab() === "faq"}><section class="faq"><For each={props.faq()}>{item => <details class="faq-item"><summary>{item.question}</summary><p>{item.answer}</p></details>}</For></section></Show>
-      {/* The shell stays mounted so switching tabs does not restart it; it is only hidden. */}
-      <section class="output-section" hidden={props.faq().length > 0 && appTab() === "faq"}><div class="output-wrap"><div class="output terminal-wrap"><AppTerminal id={props.id()} onReady={props.onTerminal ?? (() => {})} /></div></div></section>
+      {/* The shell stays mounted so switching tabs does not restart it; it is only hidden.
+          It is keyed by app, so another app gets its own terminal instead of the old buffer. */}
+      <section class="output-section" hidden={props.faq().length > 0 && appTab() === "faq"}><div class="output-wrap"><div class="output terminal-wrap"><Show when={props.id()} keyed>{(id: string) => <AppTerminal id={id} onReady={props.onTerminal ?? (() => {})} />}</Show></div></div></section>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
         <button title={props.metadata.root() + "\\apps\\" + props.metadata.id()} onClick={props.metadata.revealPath}>{`${props.metadata.root()}\\apps\\${props.metadata.id()}`}</button>
         <span>{props.metadata.appVersion() ? <>app <span title={props.metadata.appVersion() ?? undefined}>{shortVersion(props.metadata.appVersion())}</span></> : "app version unknown"}</span>
