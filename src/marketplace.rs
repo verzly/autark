@@ -21,13 +21,17 @@ const APPLIED: &str = ".autark-source";
 pub const CHANNELS: [&str; 3] = ["", "insider", "dev"];
 
 /// Validates a channel name and maps the explicit `stable` name to the default branch.
-pub fn channel(requested: &str) -> Result<String> {
+/// Developer mode may also point the clone at any marketplace branch.
+pub fn channel(requested: &str, allow_branch: bool) -> Result<String> {
     let value = requested.trim();
     let value = if value == "stable" { "" } else { value };
-    if !CHANNELS.contains(&value) {
-        bail!("invalid_argument: '{requested}' is not a marketplace channel");
+    if CHANNELS.contains(&value) {
+        return Ok(value.to_string());
     }
-    Ok(value.to_string())
+    if allow_branch && matches!(Source::parse(value)?, Source::Branch(_)) {
+        return Ok(value.to_string());
+    }
+    bail!("invalid_argument: '{requested}' is not a marketplace channel");
 }
 
 /// What the session asked the clone to track: the default branch, a branch, or a pull request.

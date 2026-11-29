@@ -2138,7 +2138,6 @@ pub fn set_marketplace_channel(
     requested: &str,
     acknowledge: bool,
 ) -> Result<()> {
-    let channel = marketplace::channel(requested)?;
     let (current, developer) = {
         let core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
         (
@@ -2146,6 +2145,8 @@ pub fn set_marketplace_channel(
             core.settings.developer_mode,
         )
     };
+    // Developer mode is the only place an arbitrary marketplace branch is allowed.
+    let channel = marketplace::channel(requested, developer)?;
     if channel == current {
         return Ok(());
     }

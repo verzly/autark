@@ -87,7 +87,7 @@ Commands (`invoke`, snake_case args):
 | `close_tab` | `app_id` | `State` |
 | `open_app_tab` | `app_id` | `State` |
 | `refresh_marketplace` | — | `State` |
-| `set_marketplace_channel` | `channel: "" \| "insider" \| "dev"` (`"stable"` maps to `""`), `acknowledge: bool` | `State` |
+| `set_marketplace_channel` | `channel: "" \| "insider" \| "dev"` (`"stable"` maps to `""`) or any branch name in developer mode, `acknowledge: bool` | `State` |
 | `check_updates` | — | `State` |
 | `install_app` | `app_id`, `approve_effects: bool` | `State` |
 | `update_app` | `app_id`, `approve_effects: bool` | `State` |
@@ -194,7 +194,9 @@ interface State {
   remembered in `settings.json` as `marketplace_channel` and applied to the shared clone on start, on
   refresh and before a recipe refresh. Switching channels refreshes the clone and reloads the catalogue;
   `dev` and `insider` recipes may be unpublished, so production mode asks first (developer mode does not)
-  and the view shows a `preview` pill while a preview channel is active.
+  and the view shows a `preview` pill while a preview channel is active. Developer mode also accepts any
+  branch name, which the marketplace view exposes as a `Branch...` button; the clone then follows that
+  branch until another channel is picked.
 - A catalogue channel is not a per-app preview source: previews stay per app, and a broken recipe in the
   catalogue only removes that app from the list.
 - Local apps are never updated from the marketplace. Duplicate ids receive `-2`, `-3`, and later suffixes.
