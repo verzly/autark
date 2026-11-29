@@ -108,7 +108,7 @@ This declaration does not install pg0, select a shared PostgreSQL binaries folde
 { "key": "port", "label": "Port", "kind": "port", "default": 8888, "help": "..." }
 ```
 
-`kind` is one of `text`, `number`, `port`, `boolean`, `path`, `file`, `folders`. `path` opens a folder picker; `file` opens a file picker. Keys must be unique per app. Autark stores the
+`kind` is one of `text`, `multiline`, `number`, `port`, `boolean`, `path`, `file`, `folders`. `path` opens a folder picker; `file` opens a file picker; `multiline` renders a text area for free-form blocks such as `KEY=value` lines. Keys must be unique per app. Autark stores the
 values in `<app>/settings.json` next to the installed manifest and exposes them to commands through
 `{settings.<key>}`. Values are validated before an operation starts: a `port` must be 1-65535. A default value
 may itself contain placeholders, for example `"default": "{app}/huggingface"`.
@@ -121,6 +121,14 @@ non-empty path and a distro list.
 
 An optional `"group": "Model"` puts the setting on its own tab of the app settings page. Settings without a group
 share the default tab; the tabs follow the order the groups first appear in the recipe.
+
+An optional `"docs": "https://..."` adds a "Configuration reference" link below the field. Use it for provider
+options that stay out of the form and belong to the upstream documentation.
+
+```json
+{ "key": "advanced_env", "label": "Extra environment", "kind": "multiline", "default": "",
+  "docs": "https://example.com/configuration", "help": "One KEY=value per line." }
+```
 
 A `path` or `file` setting is stored portably: a path picked (or typed) inside the app folder is rewritten to the
 `{app}/...` form before it is saved, so the value keeps working when the Autark root moves.
