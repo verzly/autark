@@ -299,7 +299,9 @@ body.is-loading{overflow:hidden}
 .action-menu-item:disabled{color:var(--faint);cursor:default}
 
 /* The output pane is a real terminal; it keeps the log's width and fills down to the footer. */
-.terminal-wrap{flex:1 1 auto;height:auto;min-height:0;max-height:none;padding:0;overflow:hidden;background:#000}
-.terminal-wrap .terminal{width:100%;height:100%}
+.terminal-wrap{position:relative;flex:1 1 auto;height:auto;min-height:0;max-height:none;padding:0;overflow:hidden;background:#000}
+.terminal-wrap .terminal{position:absolute;inset:0}
+/* Author display:flex would otherwise win over the hidden attribute. */
+.output-section[hidden]{display:none}
 .terminal-wrap .xterm{padding:10px 12px;height:100%}
 .terminal-wrap .xterm-viewport{background:transparent!important}

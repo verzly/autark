@@ -892,9 +892,8 @@ const AppMainPage = (props: {
         <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => { const selected = props.terminal?.()?.getSelection() ?? ""; if (selected) void run(() => navigator.clipboard.writeText(selected)); }}>Copy</button><button class="app-tab app-tab-clear" onClick={() => props.terminal?.()?.clear()}>Clear</button></Show>
       </div>
       <Show when={props.faq().length > 0 && appTab() === "faq"}><section class="faq"><For each={props.faq()}>{item => <details class="faq-item"><summary>{item.question}</summary><p>{item.answer}</p></details>}</For></section></Show>
-      <Show when={props.faq().length === 0 || appTab() === "output"}>
-        <section class="output-section"><div class="output-wrap"><div class="output terminal-wrap"><AppTerminal id={props.id()} onReady={props.onTerminal ?? (() => {})} /></div></div></section>
-      </Show>
+      {/* The shell stays mounted so switching tabs does not restart it; it is only hidden. */}
+      <section class="output-section" hidden={props.faq().length > 0 && appTab() === "faq"}><div class="output-wrap"><div class="output terminal-wrap"><AppTerminal id={props.id()} onReady={props.onTerminal ?? (() => {})} /></div></div></section>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
         <button title={props.metadata.root() + "\\apps\\" + props.metadata.id()} onClick={props.metadata.revealPath}>{`${props.metadata.root()}\\apps\\${props.metadata.id()}`}</button>
         <span>{props.metadata.appVersion() ? <>app <span title={props.metadata.appVersion() ?? undefined}>{shortVersion(props.metadata.appVersion())}</span></> : "app version unknown"}</span>

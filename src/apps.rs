@@ -1752,6 +1752,11 @@ pub fn open_terminal(
             })
         })
         .collect::<Vec<_>>();
+    // The pane opens like Autark's own terminal: what runs here and where.
+    log(app, id, format!("{} v{}", record.manifest.name, record.manifest.version));
+    log(app, id, app_dir.display().to_string());
+    log(app, id, "Autark bin and mise shims are on PATH".to_string());
+    log(app, id, String::new());
     let session =
         crate::terminal::open_session(app, id, &root, &app_dir, &settings.terminal, &shells, &envs, cols, rows)?;
     let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
