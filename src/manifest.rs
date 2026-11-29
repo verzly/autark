@@ -67,6 +67,26 @@ pub struct AppSetting {
     /// Documentation URL for this setting, linked below the field.
     #[serde(default)]
     pub docs: Option<String>,
+    /// Lines the picker offers for a multiline field, such as environment
+    /// variables that are not part of the form.
+    #[serde(default)]
+    pub suggestions: Vec<SettingSuggestion>,
+}
+
+/// One `NAME=value` line a multiline setting can insert.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettingSuggestion {
+    /// Variable name written before the `=`.
+    pub name: String,
+    /// Value written after the `=`. Absent leaves the value for the user.
+    #[serde(default)]
+    pub example: Option<String>,
+    /// Documentation URL for this entry.
+    #[serde(default)]
+    pub docs: Option<String>,
+    /// Short description shown in the picker.
+    #[serde(default)]
+    pub help: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,6 +344,39 @@ impl Manifest {
                     bail!(
                         "invalid_argument: setting `{}` docs must be an http or https URL",
                         setting.key
+                    );
+                }
+            }
+            if !setting.suggestions.is_empty() && setting.kind != SettingKind::Multiline {
+                bail!(
+                    "invalid_argument: setting `{}` suggestions require the multiline kind",
+                    setting.key
+                );
+            }
+            for suggestion in &setting.suggestions {
+                if suggestion.name.trim().is_empty() || suggestion.name.contains(['=', ' ', '\t']) {
+                    bail!(
+                        "invalid_argument: setting `{}` has an invalid suggestion name `{}`",
+                        setting.key,
+                        suggestion.name
+                    );
+                }
+                if let Some(docs) = &suggestion.docs {
+                    if !(docs.starts_with("http://") || docs.starts_with("https://")) {
+                        bail!(
+                            "invalid_argument: suggestion `{}` docs must be an http or https URL",
+                            suggestion.name
+                        );
+                    }
+                }
+                if suggestion
+                    .example
+                    .as_deref()
+                    .is_some_and(|value| value.contains(['\n', '\r']))
+                {
+                    bail!(
+                        "invalid_argument: suggestion `{}` example must be one line",
+                        suggestion.name
                     );
                 }
             }

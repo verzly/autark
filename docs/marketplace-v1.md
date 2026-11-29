@@ -130,6 +130,20 @@ options that stay out of the form and belong to the upstream documentation.
   "docs": "https://example.com/configuration", "help": "One KEY=value per line." }
 ```
 
+A multiline setting can carry `"suggestions"`, a list of `NAME=value` lines the UI offers behind a
+**Suggestions** button. The picker has a search box, shows each entry's `example`, `help` and `docs` link, and
+inserts the line on a new line of the field. Entries already present in the field are disabled. Each entry is
+`{ "name": "KEY", "example": "value", "docs": "https://...", "help": "..." }`; `name` is required and must
+contain no spaces or `=`. Values with spaces are inserted quoted. Suggestions are rejected on other kinds.
+
+```json
+{ "key": "advanced_env", "label": "Extra environment", "kind": "multiline", "default": "",
+  "suggestions": [
+    { "name": "HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS", "example": "1",
+      "docs": "https://example.com/configuration", "help": "Remote embedding concurrency." }
+  ] }
+```
+
 A `path` or `file` setting is stored portably: a path picked (or typed) inside the app folder is rewritten to the
 `{app}/...` form before it is saved, so the value keeps working when the Autark root moves.
 

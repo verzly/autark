@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, Phase, State } from "./bridge";
+import type { AppSetting, AppState, Phase, SettingSuggestion, State } from "./bridge";
 import { api, mockMode } from "./bridge";
 
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
@@ -1272,10 +1272,70 @@ function SettingField(props: { app: AppState; field: AppSetting; value: unknown;
     finally { setProbing(false); }
   };
   const value = () => props.lock ? props.lock.value : String(props.value ?? props.field.default ?? "");
+  const [picker, setPicker] = createSignal(false);
+  const insertLine = (line: string) => {
+    const name = line.split("=")[0]?.trim();
+    const current = value();
+    const present = current.split(/\r?\n/).some(raw => raw.trim().split("=")[0]?.trim() === name);
+    if (!name || present) return;
+    const kept = current.replace(/\s+$/, "");
+    props.setValue(`${kept ? `${kept}\n` : ""}${line}`);
+  };
   if (props.field.kind === "folders") return <FolderListField field={props.field} value={props.value ?? props.field.default} disabled={Boolean(props.lock)} setValue={props.setValue} />;
   return <label class="field"><span>{props.field.label}</span><Show when={props.field.kind === "boolean"} fallback={
-    <><div class="field-control"><Show when={props.field.kind === "multiline"} fallback={<input classList={{ locked: Boolean(props.lock) }} disabled={Boolean(props.lock)} type={props.field.kind === "number" || props.field.kind === "port" ? "number" : "text"} value={value()} onInput={e => { setProbe(null); props.setValue(props.field.kind === "number" || props.field.kind === "port" ? Number(e.currentTarget.value) : e.currentTarget.value); }} />}><textarea classList={{ locked: Boolean(props.lock) }} disabled={Boolean(props.lock)} rows={6} value={value()} onInput={e => { setProbe(null); props.setValue(e.currentTarget.value); }} /></Show><Show when={props.field.kind === "path" || props.field.kind === "file"}><button class="button" disabled={Boolean(props.lock)} onClick={props.choose}>Choose</button></Show><Show when={check}><button class="button" disabled={Boolean(props.lock) || probing()} onClick={() => void runProbe()}>{check === "endpoint" ? "Test" : "Check"}</button></Show><Show when={check === "model"}><button class="button" disabled={Boolean(props.lock) || probing()} onClick={() => void runModels()}>Models</button></Show><Show when={probe()}>{result => <span class={`probe-result ${result().ok ? "ok" : "fail"}`} title={result().text}>{result().ok ? "OK" : "FAIL"}: {result().text}</span>}</Show></div><Show when={models()}>{ids => <div class="model-list">{ids().map(id => <button class="button" onClick={() => props.setValue(id)}>{id}</button>)}</div>}</Show></>
-  }><input type="checkbox" role="switch" disabled={Boolean(props.lock)} checked={props.lock ? props.lock.value.toLowerCase() === "true" : Boolean(props.value ?? props.field.default)} onChange={e => props.setValue(e.currentTarget.checked)} /></Show><Show when={props.field.kind === "path"}><small>{"{app}"} is this app's folder, for example {"{app}/huggingface"}. Paths inside it are stored that way.</small></Show><Show when={props.field.docs}>{url => <a class="field-docs" href={url()} target="_blank" rel="noreferrer">Configuration reference</a>}</Show><Show when={props.lock}><small class="setting-lock-note">Set by the system environment ({props.lock?.var}). Autark cannot change it.</small></Show><Show when={props.field.help}><small>{props.field.help}</small></Show></label>;
+    <><div class="field-control"><Show when={props.field.kind === "multiline"} fallback={<input classList={{ locked: Boolean(props.lock) }} disabled={Boolean(props.lock)} type={props.field.kind === "number" || props.field.kind === "port" ? "number" : "text"} value={value()} onInput={e => { setProbe(null); props.setValue(props.field.kind === "number" || props.field.kind === "port" ? Number(e.currentTarget.value) : e.currentTarget.value); }} />}><textarea classList={{ locked: Boolean(props.lock) }} disabled={Boolean(props.lock)} rows={6} value={value()} onInput={e => { setProbe(null); props.setValue(e.currentTarget.value); }} /></Show><Show when={props.field.kind === "path" || props.field.kind === "file"}><button class="button" disabled={Boolean(props.lock)} onClick={props.choose}>Choose</button></Show><Show when={props.field.kind === "multiline" && (props.field.suggestions?.length ?? 0) > 0}><button class="button" disabled={Boolean(props.lock)} onClick={() => setPicker(true)}>Suggestions</button></Show><Show when={check}><button class="button" disabled={Boolean(props.lock) || probing()} onClick={() => void runProbe()}>{check === "endpoint" ? "Test" : "Check"}</button></Show><Show when={check === "model"}><button class="button" disabled={Boolean(props.lock) || probing()} onClick={() => void runModels()}>Models</button></Show><Show when={probe()}>{result => <span class={`probe-result ${result().ok ? "ok" : "fail"}`} title={result().text}>{result().ok ? "OK" : "FAIL"}: {result().text}</span>}</Show></div><Show when={models()}>{ids => <div class="model-list">{ids().map(id => <button class="button" onClick={() => props.setValue(id)}>{id}</button>)}</div>}</Show></>
+  }><input type="checkbox" role="switch" disabled={Boolean(props.lock)} checked={props.lock ? props.lock.value.toLowerCase() === "true" : Boolean(props.value ?? props.field.default)} onChange={e => props.setValue(e.currentTarget.checked)} /></Show><Show when={props.field.kind === "path"}><small>{"{app}"} is this app's folder, for example {"{app}/huggingface"}. Paths inside it are stored that way.</small></Show><Show when={props.field.docs}>{url => <a class="field-docs" href={url()} target="_blank" rel="noreferrer">Configuration reference</a>}</Show><Show when={props.lock}><small class="setting-lock-note">Set by the system environment ({props.lock?.var}). Autark cannot change it.</small></Show><Show when={props.field.help}><small>{props.field.help}</small></Show><Show when={picker()}><SuggestionPicker field={props.field} value={value()} onInsert={insertLine} onClose={() => setPicker(false)} /></Show></label>;
+}
+
+/// Picker for the `NAME=value` lines a multiline field accepts. Lines already in
+/// the field stay visible but cannot be picked again.
+function SuggestionPicker(props: { field: AppSetting; value: string; onInsert: (line: string) => void; onClose: () => void }) {
+  const [query, setQuery] = createSignal("");
+  let input: HTMLInputElement | undefined;
+  onMount(() => input?.focus());
+  const used = createMemo(() => {
+    const names = new Set<string>();
+    for (const raw of props.value.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      names.add(line.split("=")[0]?.trim() ?? "");
+    }
+    return names;
+  });
+  const items = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return (props.field.suggestions ?? []).filter(s => !q || `${s.name} ${s.help ?? ""}`.toLowerCase().includes(q));
+  });
+  const line = (s: SettingSuggestion) => {
+    const example = s.example ?? "";
+    const value = example && /[\s"']/.test(example) ? `"${example.replaceAll('"', '\\"')}"` : example;
+    return `${s.name}=${value}`;
+  };
+  return (
+    <div class="backdrop" tabIndex={-1} onKeyDown={e => { if (e.key === "Escape") props.onClose(); }} onClick={e => { if (e.target === e.currentTarget) props.onClose(); }}>
+      <div class="dialog suggestion-dialog" role="dialog" aria-modal="true" aria-label={`${props.field.label} suggestions`}>
+        <div class="dialog-title"><div><span class="eyebrow">SUGGESTIONS</span><h2>{props.field.label}</h2></div><button class="icon-button" aria-label="Close suggestions" onClick={props.onClose}><Icon name="close" /></button></div>
+        <input ref={input} class="suggestion-search" type="search" placeholder="Search variables" value={query()} onInput={e => setQuery(e.currentTarget.value)} />
+        <div class="suggestion-list">
+          <For each={items()}>{s => {
+            const present = () => used().has(s.name);
+            return <div classList={{ "suggestion-row": true, used: present() }}>
+              <div class="suggestion-main">
+                <span class="suggestion-name">{s.name}</span>
+                <Show when={s.help}><small>{s.help}</small></Show>
+                <Show when={s.example}><code>{s.example}</code></Show>
+              </div>
+              <div class="suggestion-actions">
+                <Show when={s.docs}>{url => <a class="field-docs" href={url()} target="_blank" rel="noreferrer">Docs</a>}</Show>
+                <button class="button" disabled={present()} onClick={() => { props.onInsert(line(s)); props.onClose(); }}>{present() ? "Already set" : "Insert"}</button>
+              </div>
+            </div>;
+          }}</For>
+          <Show when={items().length === 0}><p class="suggestion-empty">No suggestion matches.</p></Show>
+        </div>
+      </div>
+    </div>
+  );
 }
 /// Keeps a picked folder portable: anything inside the app folder becomes `{app}/...`.
 function asPortable(picked: string, appDir: string) {
