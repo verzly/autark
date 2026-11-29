@@ -289,8 +289,9 @@ body.is-loading{overflow:hidden}
 .suggestion-actions .button{height:24px;padding:0 9px;font-size:11px}
 .suggestion-empty{margin:8px 9px;color:#8a8a8a;font-size:11px}
 /* A running app still holds its window: a prompt line under the last log. */
-.log-prompt{margin-top:12px;font:12px var(--mono);color:#9b9b9b;user-select:none}
+.log-prompt{margin-top:12px;font:12px var(--mono);color:#d7d7d7;user-select:none;white-space:pre-wrap;overflow-wrap:anywhere}
 .log-prompt .prompt-mark{color:#d0aa61}
 .log-prompt .prompt-cursor{display:inline-block;width:1ch;color:#d0aa61;animation:prompt-blink 1s step-end infinite}
 @keyframes prompt-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
 @media(prefers-reduced-motion:reduce){.log-prompt .prompt-cursor{animation:none}}
+.output:focus{outline:none}

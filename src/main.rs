@@ -614,6 +614,23 @@ async fn run_action(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn run_command(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    app_id: String,
+    command: String,
+) -> CmdResult<State> {
+    let inner = shared.inner().clone();
+    let task = inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apps::run_command(&app, &task, &app_id, &command)
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))??;
+    Ok(apps::wire(&inner))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn stop_app(
     app: AppHandle,
     shared: TauriState<'_, Arc<Shared>>,
@@ -948,6 +965,7 @@ fn main() {
             update_all,
             start_app,
             run_action,
+            run_command,
             stop_app,
             open_app,
             remove_app,

@@ -68,6 +68,7 @@ export const api = {
   startApp: (app_id: string) => invoke<State>("start_app", { app_id }),
   stopApp: (app_id: string) => invoke<State>("stop_app", { app_id }),
   runAction: (app_id: string, action_id: string) => invoke<State>("run_action", { app_id, action_id }),
+  runCommand: (app_id: string, command: string) => invoke<State>("run_command", { app_id, command }),
   openApp: (app_id: string) => invoke<State>("open_app", { app_id }),
   removeApp: (app_id: string, confirm: string) => invoke<State>("remove_app", { app_id, confirm }),
   resetAutark: (confirm: string) => invoke<State>("reset_autark", { confirm }),

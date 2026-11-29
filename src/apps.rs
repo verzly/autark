@@ -1717,6 +1717,34 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
     result
 }
 
+/// Runs a command the user typed into an app's output, in the app folder.
+pub fn run_command(app: &AppHandle, shared: &Arc<Shared>, id: &str, line: &str) -> Result<()> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(());
+    }
+    let record = find_record(shared, id)?;
+    reserve(shared, id, "command")?;
+    let result = (|| {
+        let settings = shared.plugin_settings();
+        let root = settings.root_path();
+        let app_dir = manifest::app_dir(&root, id);
+        let values = record.settings.clone();
+        // A typed line is a shell command, so it goes through PowerShell instead of
+        // an argv array. It keeps the app environment and runs in the app folder.
+        let mut command = tools::new_command("powershell");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(line);
+        apply_environment(&mut command, &root, &app_dir, &record.manifest, &values)?;
+        command.current_dir(&app_dir);
+        run_streaming(app, id, line.to_string(), command)
+    })();
+    release(shared, id);
+    emit_state(app, shared);
+    result
+}
+
 fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
     let record = find_record(shared, id)?;
     if !record.installed {

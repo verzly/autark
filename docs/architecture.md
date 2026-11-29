@@ -94,6 +94,7 @@ Commands (`invoke`, snake_case args):
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
+| `run_command` | `app_id`, `command` (run through PowerShell in the app folder with the manifest environment) | `State` |
 | `stop_app` | `app_id` | `State` |
 | `open_app` | `app_id` | `State` |
 | `remove_app` | `app_id`, `confirm: string` | `State` |

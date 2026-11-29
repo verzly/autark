@@ -185,6 +185,37 @@ export default function App() {
     onCleanup(() => window.clearInterval(id));
   });
   const logs = () => buffers()[active() ?? ""] ?? [];
+  // Typed text for the console line at the end of the log; Enter runs it.
+  const [typed, setTyped] = createSignal("");
+  const runTyped = async (id: string) => {
+    const line = typed().trim();
+    if (!line || state().busy) return;
+    setTyped("");
+    setFollow(true);
+    if (mockMode()) {
+      setBuffers(b => ({ ...b, [id]: [...(b[id] ?? []), `$ ${line}`] }));
+      return;
+    }
+    await run(() => api.runCommand(id, line));
+    output?.focus();
+  };
+  const typeKey = (id: string, event: KeyboardEvent) => {
+    if (state().busy) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void runTyped(id);
+      return;
+    }
+    if (event.key === "Backspace") {
+      event.preventDefault();
+      setTyped(value => value.slice(0, -1));
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      setTyped(value => value + event.key);
+    }
+  };
   const miseLogs = () => buffers()["mise.exe"] ?? [];
   // The download script prints "mise download <n>%", so the bar follows real bytes.
   const misePercent = () => {
@@ -786,7 +817,12 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     | { type: "builtin"; path: () => string | null; name: () => string }
     | { type: "marketplace"; root: () => string; id: () => string; appVersion: () => string | null; updateAvailable: () => boolean; latestVersion: () => string | null; upstreamVersion: () => string | null; local: () => boolean; recipeVersion: () => string | null; revealPath: () => void; checkUpdates: () => void };
   type AppMainLinks = { homepage?: () => string | null; license?: () => string | null; preview?: { visible: () => boolean; branch: () => string; disabled: () => boolean; appName: () => string; onRestore: () => void; onRefresh: () => void } };
-  const AppMainPage = (props: {
+  // The log acts as a console: keystrokes collect on the prompt line and Enter runs them.
+const LogPrompt = (props: { text: () => string; busy: () => boolean }) => (
+  <Show when={!props.busy()}><div class="log-prompt" aria-hidden="true"><span class="prompt-mark">$&nbsp;</span>{props.text()}<span class="prompt-cursor">|</span></div></Show>
+);
+
+const AppMainPage = (props: {
     id: () => string;
     name: () => string;
     badge: { src: () => string | null; fallback: () => string; hue?: () => number };
@@ -828,9 +864,9 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </div>
       <Show when={props.faq().length > 0 && appTab() === "faq"}><section class="faq"><For each={props.faq()}>{item => <details class="faq-item"><summary>{item.question}</summary><p>{item.answer}</p></details>}</For></section></Show>
       <Show when={props.faq().length === 0 || appTab() === "output"}>
-        <section class="output-section"><div class="output-wrap"><div class="output" ref={output} onScroll={() => output && setFollow(output.scrollHeight - output.scrollTop - output.clientHeight < 24)}>
+        <section class="output-section"><div class="output-wrap"><div class="output" ref={output} tabindex={0} onKeyDown={event => typeKey(props.id(), event)} onScroll={() => output && setFollow(output.scrollHeight - output.scrollTop - output.clientHeight < 24)}>
           <Show when={logs().length} fallback={<span class="quiet">Operation output will appear here.</span>}><Index each={logEntriesFor(logs())}>{entry => <Show when={!entry().spacer} fallback={<div class="log-spacer" aria-hidden="true" />}><div class={`log ${lineTone(entry().line)}`}><LogText line={entry().line} /></div></Show>}</Index></Show>
-          <Show when={!state().busy}><div class="log-prompt" aria-hidden="true"><span class="prompt-mark">$&nbsp;</span><span class="prompt-cursor">|</span></div></Show>
+          <LogPrompt text={typed} busy={() => state().busy} />
         </div><Show when={!follow() && logs().length}><button class="jump" onClick={() => { if (output) output.scrollTop = output.scrollHeight; setFollow(true); }}>Jump to latest</button></Show></div></section>
       </Show>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
