@@ -462,7 +462,7 @@ export default function App() {
     const settings = { ...state().settings, force_terminal_operations };
     if (mockMode()) { setState(s => ({ ...s, settings })); return; }
     void run(() => api.saveSettings(settings));
-  };  const setGlobalPref = (key: "tray_enabled" | "start_with_windows" | "close_to_tray" | "experimental_local_apps" | "force_local_mise" | "animations" | "developer_mode", next: boolean) => {
+  };  const setGlobalPref = (key: "tray_enabled" | "start_with_windows" | "close_to_tray" | "experimental_local_apps" | "force_local_mise" | "animations" | "developer_mode" | "collapse_actions", next: boolean) => {
     const settings = { ...state().settings, [key]: next };
     if (key === "experimental_local_apps" && !next) setMarketFilter("marketplace");
     if (mockMode()) setState(s => ({ ...s, settings }));
@@ -809,7 +809,7 @@ export default function App() {
       <footer class="about"><span>Autark <b>v{version()}{import.meta.env.DEV ? " (dev)" : ""}</b></span><span>AGPL-3.0</span><button onClick={() => openUrl("https://github.com/verzly/autark")}>Source</button><button onClick={() => openUrl("https://github.com/verzly/autark-marketplace")}>Marketplace</button></footer>
     </section>;
   };
-type AppMainAction = { id: string; label: () => string; className: () => string; visible: () => boolean; disabled: () => boolean; onClick: () => void; title?: () => string };
+type AppMainAction = { id: string; label: () => string; className: () => string; visible: () => boolean; disabled: () => boolean; onClick: () => void; title?: () => string; secondary?: boolean };
   type AppMainVersion =
     | { type: "builtin"; version: () => string | null; ownership: () => string }
     | { type: "marketplace"; appVersion: () => string | null; local: () => boolean; recipeVersion: () => string | null; updateAvailable: () => boolean; latestRecipeVersion: () => string | null; newerUpstream: () => boolean; upstreamVersion: () => string | null; preview: () => string | null };
@@ -834,6 +834,7 @@ const AppMainPage = (props: {
     settingsLabel: string;
     onSettings: () => void;
     actions: () => AppMainAction[];
+    collapse?: () => boolean;
     panels?: JSX.Element;
     faq: () => AppState["faq"];
     metadata: AppMainMetadata;
@@ -854,7 +855,8 @@ const AppMainPage = (props: {
       </div>
       <Show when={props.status}>{status => <div class="status-line"><span class={`dot ${status().phase()}`} /><Show when={working(status().phase())}><span class="progress"><i /></span></Show><span class="phase-label">{status().step() ? `(${status().step()?.index}/${status().step()?.total}) ${status().step()?.name}` : status().phase().replace("_", " ")}</span><Show when={working(status().phase()) && status().elapsed() != null}><span class="elapsed">run {duration(status().elapsed()!)}</span></Show></div>}</Show>
       <div class="actions"><button class="button icon-only" aria-label={props.backLabel} title={props.backLabel} onClick={props.onBack}><Icon name="back" /></button><button class="button icon-only" aria-label={props.settingsLabel} title="Settings" onClick={props.onSettings}><Icon name="gear" /></button>
-        <For each={props.actions()}>{item => <Show when={item.visible()}><button class={`button ${item.className()}`} disabled={item.disabled()} title={item.title?.()} onClick={item.onClick}>{item.label()}</button></Show>}</For>
+        <For each={props.actions()}>{item => <Show when={item.visible() && !(props.collapse?.() && item.secondary)}><button class={`button ${item.className()}`} disabled={item.disabled()} title={item.title?.()} onClick={item.onClick}>{item.label()}</button></Show>}</For>
+        <Show when={props.collapse?.() && props.actions().some(item => item.secondary && item.visible())}><details class="action-menu"><summary class="button icon-only" aria-label="More actions" title="More actions"><Icon name="menu" /></summary><div class="action-menu-list" role="menu"><For each={props.actions().filter(item => item.secondary && item.visible())}>{item => <button class="action-menu-item" role="menuitem" disabled={item.disabled()} title={item.title?.()} onClick={event => { item.onClick(); event.currentTarget.closest("details")?.removeAttribute("open"); }}>{item.label()}</button>}</For></div></details></Show>
       </div>
       {props.panels}
       <div class="app-tabs" role="tablist">
@@ -973,6 +975,9 @@ const AppMainPage = (props: {
               return <button class={`market-filter ${state().settings.terminal === value ? "active" : ""}`} aria-pressed={state().settings.terminal === value} disabled={missing()} title={missing() ? `${label} was not found on this machine` : `Open ${label}`} onClick={() => setTerminal(value)}>{label}</button>;
             }}</For>
           </div>
+        </section>
+        <section class="preference-section"><h2>App actions</h2><p>A recipe can declare actions next to Start and Open. They are secondary, so they stay together by default.</p>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={state().settings.collapse_actions} onChange={e => setGlobalPref("collapse_actions", e.currentTarget.checked)} /><span><b>Group them in a menu</b><small>On: one menu button in the app header holds them. Off: each action gets its own button.</small></span></label>
         </section>
         <section class="preference-section"><h2>Reset Autark</h2><p>Deletes the marketplace clone, runtime tools and every installed app in the Autark folder, then starts the wizard again.</p>
           <Show when={!resetConfirm()}><button class="button" disabled={state().busy} onClick={() => { setResetText(""); setResetConfirm(true); }}>Reset Autark</button></Show>
@@ -1220,7 +1225,7 @@ const AppMainPage = (props: {
           { id: "start", label: () => "Start", className: () => "", visible: () => a().can_start, disabled: () => !canStart(), onClick: () => action("start", a()) },
           { id: "stop", label: () => "Stop", className: () => "", visible: () => a().can_start, disabled: () => !canStop(), onClick: () => action("stop", a()) },
           { id: "open", label: () => "Open", className: () => "", visible: () => true, disabled: () => busyApp() || !a().url, onClick: () => action("open", a()) },
-          ...a().actions.map(item => ({ id: item.id, label: () => item.label, className: () => "", visible: () => true, disabled: () => busyApp() || !a().installed, onClick: () => item.confirm ? setPanel(`action:${item.id}`) : void run(() => api.runAction(a().id, item.id)) })),
+          ...a().actions.map(item => ({ id: item.id, label: () => item.label, className: () => "", visible: () => true, disabled: () => busyApp() || !a().installed, secondary: true, onClick: () => item.confirm ? setPanel(`action:${item.id}`) : void run(() => api.runAction(a().id, item.id)) })),
           { id: "cancel", label: () => "Cancel operation", className: () => "", visible: () => working(p()), disabled: () => false, onClick: () => action("cancel", a()) },
         ];
         return <Show when={appSettingsOpen() === a().id} fallback={<AppMainPage id={() => a().id} name={() => a().name}
@@ -1230,6 +1235,7 @@ const AppMainPage = (props: {
           status={{ phase: p, step: () => a().step, elapsed }}
           backLabel="Back" onBack={() => { setActive(null); setChooser(false); }} settingsLabel={`${a().name} settings`} onSettings={() => { setPanel(null); setAppSettingsTab("General"); setAppSettingsOpen(a().id); }}
           actions={pageActions}
+          collapse={() => state().settings.collapse_actions}
           panels={<><Show when={panel() === "install"}><div class="inline-panel"><p>Setup may install system components through mise and requires network access.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={confirmInstall}>Confirm</button></div></div></Show><Show when={panel() === "restore"}><div class="inline-panel"><p>Reinstall this app from the marketplace's default branch? The preview build is replaced. Settings and user data are preserved.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={() => { setPanel(null); restoreApp(a()); }}>Restore</button></div></div></Show><For each={a().actions.filter(item => item.confirm && panel() === `action:${item.id}`)}>{item => <div class="inline-panel"><p>Run {item.label}?</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp() || !a().installed} onClick={() => { setPanel(null); void run(() => api.runAction(a().id, item.id)); }}>Confirm</button></div></div>}</For></>}
           faq={() => a().faq}
           metadata={{ type: "marketplace", root: () => state().settings.root, id: () => a().id, appVersion: () => a().version_app, updateAvailable: () => a().update_available, latestVersion: () => a().version_latest, upstreamVersion: () => resolvedUpstreamVersion(a()), local: () => a().local, recipeVersion: () => a().version_installed, revealPath: () => reveal("app", a().id), checkUpdates: () => void run(() => api.checkUpdates()) }} />}>

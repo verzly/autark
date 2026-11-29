@@ -44,6 +44,8 @@ pub struct Settings {
     pub developer_mode: bool,
     /// Runs install, update and other commands in a separate terminal that stays open.
     pub force_terminal_operations: bool,
+    /// Keeps the secondary actions a recipe declares in one menu on the app page.
+    pub collapse_actions: bool,
     /// Day bucket (unix seconds / 86400) of the last successful update notification.
     pub marketplace_notified_window: Option<u64>,
 }
@@ -79,6 +81,7 @@ impl Default for Settings {
             terminal: default_terminal(),
             developer_mode: false,
             force_terminal_operations: false,
+            collapse_actions: true,
             marketplace_notified_window: None,
         }
     }
