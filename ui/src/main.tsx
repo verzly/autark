@@ -176,7 +176,7 @@ export default function App() {
   });
   const [version, setVersion] = createSignal("dev");
   createEffect(() => { if (chooser()) queueMicrotask(() => dialogInput?.focus()); });
-  createEffect(() => { logs(); if (output && follow()) output.scrollTop = output.scrollHeight; });
+  createEffect(() => { logs(); state().busy; if (output && follow()) output.scrollTop = output.scrollHeight; });
   createEffect(() => {
     const app = currentApp();
     if (!app || !working(app.phase)) return;
@@ -830,7 +830,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       <Show when={props.faq().length === 0 || appTab() === "output"}>
         <section class="output-section"><div class="output-wrap"><div class="output" ref={output} onScroll={() => output && setFollow(output.scrollHeight - output.scrollTop - output.clientHeight < 24)}>
           <Show when={logs().length} fallback={<span class="quiet">Operation output will appear here.</span>}><Index each={logEntriesFor(logs())}>{entry => <Show when={!entry().spacer} fallback={<div class="log-spacer" aria-hidden="true" />}><div class={`log ${lineTone(entry().line)}`}><LogText line={entry().line} /></div></Show>}</Index></Show>
-          <Show when={logs().length && props.status?.phase() === "running"}><div class="log-prompt" aria-hidden="true"><span class="prompt-mark">$&nbsp;</span><span class="prompt-cursor">|</span></div></Show>
+          <Show when={!state().busy}><div class="log-prompt" aria-hidden="true"><span class="prompt-mark">$&nbsp;</span><span class="prompt-cursor">|</span></div></Show>
         </div><Show when={!follow() && logs().length}><button class="jump" onClick={() => { if (output) output.scrollTop = output.scrollHeight; setFollow(true); }}>Jump to latest</button></Show></div></section>
       </Show>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
