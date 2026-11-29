@@ -37,6 +37,8 @@ pub struct FaqItem {
 #[serde(rename_all = "snake_case")]
 pub enum SettingKind {
     Text,
+    /// Free-form multi-line text, such as a block of `KEY=value` lines.
+    Multiline,
     Number,
     Port,
     Boolean,
@@ -62,6 +64,9 @@ pub struct AppSetting {
     /// machine already defines any of them.
     #[serde(default)]
     pub locked_by: Vec<String>,
+    /// Documentation URL for this setting, linked below the field.
+    #[serde(default)]
+    pub docs: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -314,6 +319,14 @@ impl Manifest {
                 bail!("invalid_argument: duplicate setting `{}`", setting.key);
             }
             validate_value(setting.kind, &setting.key, &setting.default)?;
+            if let Some(docs) = &setting.docs {
+                if !(docs.starts_with("http://") || docs.starts_with("https://")) {
+                    bail!(
+                        "invalid_argument: setting `{}` docs must be an http or https URL",
+                        setting.key
+                    );
+                }
+            }
             for name in &setting.locked_by {
                 if name.trim().is_empty() {
                     bail!(
@@ -447,7 +460,7 @@ fn expand_depth(
 
 fn validate_value(kind: SettingKind, key: &str, value: &Value) -> Result<()> {
     match kind {
-        SettingKind::Text | SettingKind::Path | SettingKind::File => {
+        SettingKind::Text | SettingKind::Multiline | SettingKind::Path | SettingKind::File => {
             if !value.is_string() {
                 bail!("invalid_argument: setting `{key}` must be a string");
             }

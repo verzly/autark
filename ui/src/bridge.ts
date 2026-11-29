@@ -6,7 +6,7 @@ export interface MiseInfo { available: boolean; source: string; path: string | n
 export interface GitExternal { path: string; version: string | null; from_mise: boolean }
 export interface GitInfo { installed: boolean; version: string | null; path: string | null; external: GitExternal | null }
 export interface BinInfo { available: boolean; installed: boolean; external: boolean; path: string | null; local_path: string; install_dir: string; detected: DetectedMise[] }
-export interface AppSetting { key: string; label: string; kind: "text" | "number" | "port" | "boolean" | "path" | "file" | "folders"; default: unknown; help?: string | null; group?: string | null }
+export interface AppSetting { key: string; label: string; kind: "text" | "multiline" | "number" | "port" | "boolean" | "path" | "file" | "folders"; default: unknown; help?: string | null; group?: string | null; docs?: string | null }
 export interface AppAction { id: string; label: string; confirm: boolean }
 export interface SettingsLock { key: string; var: string; value: string }
 export interface AppPrefs { auto_start: boolean; shortcut_autostart: boolean; shortcut_background: boolean; source_ref: string | null }
