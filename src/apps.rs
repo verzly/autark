@@ -1796,6 +1796,10 @@ fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
         }
         echo.push_str(&echo_arg(arg));
     }
+    // The console opens like the Autark terminal: the app and its folder first.
+    log(app, id, format!("{} v{}", manifest.name, manifest.version));
+    log(app, id, app_dir.display().to_string());
+    log(app, id, String::new());
     log(app, id, format!("$ {echo}"));
 
     if let Some(template) = manifest.launch.url.clone() {
