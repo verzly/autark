@@ -271,3 +271,19 @@ body.is-loading{overflow:hidden}
 @media(max-width:620px){.market-detail-grid{grid-template-columns:1fr;gap:18px}}
 
 .field-control>textarea{flex:1;min-height:110px;padding:7px 9px;border:1px solid #303030;border-radius:5px;background:#101010;color:#eee;font-family:Consolas,"Courier New",monospace;font-size:12px;line-height:1.5;resize:vertical}.field-control>textarea.locked{opacity:.6}.field-docs{align-self:flex-start;color:#8fb4dd;font-size:11px;text-decoration:none}.field-docs:hover{text-decoration:underline}
+
+/* Suggested lines for a multiline setting */
+.suggestion-dialog{width:min(620px,100%)}
+.suggestion-search{width:100%;padding:7px 9px;border:1px solid #303030;border-radius:5px;background:#101010;color:#eee;font-size:12px}
+.suggestion-search:focus{outline:none;border-color:#4a5f78}
+.suggestion-list{display:flex;flex-direction:column;max-height:min(52vh,420px);overflow:auto;margin-top:10px}
+.suggestion-row{display:flex;align-items:flex-start;gap:12px;padding:8px 9px;border-radius:6px}
+.suggestion-row+.suggestion-row{border-top:1px solid #202020}
+.suggestion-row.used{opacity:.55}
+.suggestion-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.suggestion-name{color:#e6e6e6;font:12px var(--mono);overflow-wrap:anywhere}
+.suggestion-main small{color:#8a8a8a;font-size:11px;line-height:1.45}
+.suggestion-main code{color:#9fb4d0;font:11px var(--mono);overflow-wrap:anywhere}
+.suggestion-actions{display:flex;flex:none;align-items:center;gap:8px}
+.suggestion-actions .button{height:24px;padding:0 9px;font-size:11px}
+.suggestion-empty{margin:8px 9px;color:#8a8a8a;font-size:11px}

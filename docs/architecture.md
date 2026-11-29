@@ -132,7 +132,7 @@ interface Settings {
   wizard_complete: boolean;
 }
 
-interface AppSetting { key: string; label: string; kind: "text" | "multiline" | "number" | "port" | "boolean" | "path" | "file" | "folders"; default: unknown; help?: string | null; group?: string | null; docs?: string | null }
+interface AppSetting { key: string; label: string; kind: "text" | "multiline" | "number" | "port" | "boolean" | "path" | "file" | "folders"; default: unknown; help?: string | null; group?: string | null; docs?: string | null; suggestions?: SettingSuggestion[] }
 
 interface AppState {
   id: string; name: string; description: string; local: boolean;
