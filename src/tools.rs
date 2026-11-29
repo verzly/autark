@@ -378,6 +378,11 @@ pub fn probe(settings: &Settings) -> MiseInfo {
     if let Some(mise) = bin.iter_mut().find(|entry| entry.name.eq_ignore_ascii_case("mise.exe")) {
         mise.version = version.clone();
     }
+    // bin is a Go binary, so Windows reports no ProductVersion for it; ask it directly.
+    if let Some(entry) = bin.iter_mut().find(|entry| entry.name.eq_ignore_ascii_case("bin.exe")) {
+        entry.version = run_version(Path::new(&entry.path), &root)
+            .map(|line| line.rsplit(' ').next().unwrap_or(&line).to_string());
+    }
     let own = local_mise(&root);
     let own_key = own.to_string_lossy().to_lowercase();
     let detected: Vec<DetectedMise> = where_tool("mise")
