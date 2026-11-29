@@ -614,20 +614,45 @@ async fn run_action(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn run_command(
+async fn open_app_terminal(
     app: AppHandle,
     shared: TauriState<'_, Arc<Shared>>,
     app_id: String,
-    command: String,
-) -> CmdResult<State> {
+    cols: u16,
+    rows: u16,
+) -> CmdResult<()> {
     let inner = shared.inner().clone();
+    let handle = app.clone();
     let task = inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        apps::run_command(&app, &task, &app_id, &command)
+        apps::open_terminal(&handle, &task, &app_id, cols, rows)
     })
     .await
     .map_err(|error| CmdError::new("internal", error.to_string()))??;
-    Ok(apps::wire(&inner))
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn write_app_terminal(shared: TauriState<'_, Arc<Shared>>, app_id: String, data: String) -> CmdResult<()> {
+    apps::write_terminal(&shared, &app_id, &data);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn resize_app_terminal(
+    shared: TauriState<'_, Arc<Shared>>,
+    app_id: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<()> {
+    apps::resize_terminal(&shared, &app_id, cols, rows);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn close_app_terminal(shared: TauriState<'_, Arc<Shared>>, app_id: String) -> CmdResult<()> {
+    apps::close_terminal(&shared, &app_id);
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -965,7 +990,10 @@ fn main() {
             update_all,
             start_app,
             run_action,
-            run_command,
+            open_app_terminal,
+            write_app_terminal,
+            resize_app_terminal,
+            close_app_terminal,
             stop_app,
             open_app,
             remove_app,

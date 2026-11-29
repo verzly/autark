@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use tauri::Emitter;
 
 use crate::tools;
 
@@ -279,4 +281,138 @@ mod tests {
         assert_eq!(selected("sh", &with), "sh");
         assert_eq!(selected("cmd", &with), "cmd");
     }
+}
+
+/// One live shell behind an app's output pane.
+///
+/// The pane is a real terminal: a ConPTY session that keeps the app environment,
+/// so colours, prompts and interactive programs behave like the console window.
+pub struct Session {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: Box<dyn std::io::Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Session {
+    pub fn write(&mut self, data: &str) {
+        let _ = self.writer.write_all(data.as_bytes());
+        let _ = self.writer.flush();
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.master.resize(portable_pty::PtySize {
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct TerminalOutput {
+    app_id: String,
+    data: String,
+}
+
+/// Splits what the shell wrote into text and the bytes of a character that is
+/// still incomplete, so a multi-byte character is never mangled at a chunk edge.
+fn split_utf8(bytes: &[u8]) -> (String, Vec<u8>) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), Vec::new()),
+        Err(error) => {
+            let valid = error.valid_up_to();
+            let text = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+            let rest = match error.error_len() {
+                Some(length) => &bytes[valid + length..],
+                None => &bytes[valid..],
+            };
+            (text, rest.to_vec())
+        }
+    }
+}
+
+/// Starts a shell in the app folder and streams its output to the window.
+pub fn open_session(
+    app: &tauri::AppHandle,
+    id: &str,
+    root: &Path,
+    app_dir: &Path,
+    requested: &str,
+    shells: &tools::TerminalInfo,
+    envs: &[(String, String)],
+    cols: u16,
+    rows: u16,
+) -> Result<Session> {
+    let shell = selected(requested, shells);
+    let program = match shell {
+        "bash" => shells.bash.clone().unwrap_or_else(|| "bash".to_string()),
+        "sh" => shells.sh.clone().unwrap_or_else(|| "sh".to_string()),
+        "cmd" => "cmd.exe".to_string(),
+        _ => "powershell.exe".to_string(),
+    };
+    let mut command = portable_pty::CommandBuilder::new(program);
+    match shell {
+        "bash" | "sh" => {
+            command.arg("-i");
+        }
+        "cmd" => {}
+        _ => {
+            command.arg("-NoLogo");
+        }
+    }
+    command.env_clear();
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.cwd(app_dir);
+    command.env("PATH", autark_path(root));
+    command.env("TERM", "xterm-256color");
+    let system = portable_pty::native_pty_system();
+    let pair = system.openpty(portable_pty::PtySize {
+        rows: rows.max(1),
+        cols: cols.max(1),
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let child = pair.slave.spawn_command(command)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    let handle = app.clone();
+    let app_id = id.to_string();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    carry.extend_from_slice(&buffer[..count]);
+                    let (text, rest) = split_utf8(&carry);
+                    carry = rest;
+                    if !text.is_empty() {
+                        let _ = handle.emit(
+                            "terminal-output",
+                            TerminalOutput {
+                                app_id: app_id.clone(),
+                                data: text,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    });
+    Ok(Session {
+        master: pair.master,
+        writer,
+        child,
+    })
 }

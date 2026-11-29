@@ -489,6 +489,8 @@ pub struct Shared {
     pub core: Mutex<Core>,
     pub operations: Mutex<HashMap<String, Operation>>,
     pub children: Mutex<HashMap<String, Child>>,
+    /// Live shells behind the output pane, one per open app page.
+    pub terminals: Mutex<HashMap<String, crate::terminal::Session>>,
 }
 
 impl Shared {
@@ -529,6 +531,7 @@ impl Shared {
             core: Mutex::new(core),
             operations: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1717,32 +1720,63 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
     result
 }
 
-/// Runs a command the user typed into an app's output, in the app folder.
-pub fn run_command(app: &AppHandle, shared: &Arc<Shared>, id: &str, line: &str) -> Result<()> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Ok(());
-    }
+/// Opens the shell behind an app's output pane, replacing a previous one.
+pub fn open_terminal(
+    app: &AppHandle,
+    shared: &Arc<Shared>,
+    id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
     let record = find_record(shared, id)?;
-    reserve(shared, id, "command")?;
-    let result = (|| {
-        let settings = shared.plugin_settings();
-        let root = settings.root_path();
-        let app_dir = manifest::app_dir(&root, id);
-        let values = record.settings.clone();
-        // A typed line is a shell command, so it goes through PowerShell instead of
-        // an argv array. It keeps the app environment and runs in the app folder.
-        let mut command = tools::new_command("powershell");
-        command
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(line);
-        apply_environment(&mut command, &root, &app_dir, &record.manifest, &values)?;
-        command.current_dir(&app_dir);
-        run_streaming(app, id, line.to_string(), command)
-    })();
-    release(shared, id);
-    emit_state(app, shared);
-    result
+    let settings = shared.plugin_settings();
+    let root = settings.root_path();
+    let app_dir = manifest::app_dir(&root, id);
+    let values = record.settings.clone();
+    let shells = {
+        let core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+        core.terminal.clone()
+    };
+    // A throwaway command carries the same environment the app gets, so the
+    // shell sees the recipe variables and resolves the app-local tools.
+    let mut probe = tools::new_command("cmd.exe");
+    apply_environment(&mut probe, &root, &app_dir, &record.manifest, &values)?;
+    let envs = probe
+        .get_envs()
+        .filter_map(|(key, value)| {
+            value.map(|value| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let session =
+        crate::terminal::open_session(app, id, &root, &app_dir, &settings.terminal, &shells, &envs, cols, rows)?;
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    // Dropping the old session kills its shell.
+    terminals.insert(id.to_string(), session);
+    Ok(())
+}
+
+pub fn write_terminal(shared: &Shared, id: &str, data: &str) {
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(session) = terminals.get_mut(id) {
+        session.write(data);
+    }
+}
+
+pub fn resize_terminal(shared: &Shared, id: &str, cols: u16, rows: u16) {
+    let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(session) = terminals.get(id) {
+        session.resize(cols, rows);
+    }
+}
+
+pub fn close_terminal(shared: &Shared, id: &str) {
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    terminals.remove(id);
 }
 
 fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
