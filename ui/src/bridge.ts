@@ -68,7 +68,10 @@ export const api = {
   startApp: (app_id: string) => invoke<State>("start_app", { app_id }),
   stopApp: (app_id: string) => invoke<State>("stop_app", { app_id }),
   runAction: (app_id: string, action_id: string) => invoke<State>("run_action", { app_id, action_id }),
-  runCommand: (app_id: string, command: string) => invoke<State>("run_command", { app_id, command }),
+  openAppTerminal: (app_id: string, cols: number, rows: number) => invoke<void>("open_app_terminal", { app_id, cols, rows }),
+  writeAppTerminal: (app_id: string, data: string) => invoke<void>("write_app_terminal", { app_id, data }),
+  resizeAppTerminal: (app_id: string, cols: number, rows: number) => invoke<void>("resize_app_terminal", { app_id, cols, rows }),
+  closeAppTerminal: (app_id: string) => invoke<void>("close_app_terminal", { app_id }),
   openApp: (app_id: string) => invoke<State>("open_app", { app_id }),
   removeApp: (app_id: string, confirm: string) => invoke<State>("remove_app", { app_id, confirm }),
   resetAutark: (confirm: string) => invoke<State>("reset_autark", { confirm }),
@@ -91,6 +94,11 @@ export const api = {
     if (!isTauri()) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     return listen<State>("state", event => fn(event.payload));
+  },
+  onTerminalOutput: async (fn: (event: { app_id: string; data: string }) => void) => {
+    if (!isTauri()) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<{ app_id: string; data: string }>("terminal-output", event => fn(event.payload));
   },
   onLog: async (fn: (event: { app_id: string; line: string }) => void) => {
     if (!isTauri()) return () => {};

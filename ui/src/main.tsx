@@ -93,7 +93,7 @@ export default function App() {
   const [forceTerminalConfirm, setForceTerminalConfirm] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [buffers, setBuffers] = createSignal<Record<string, string[]>>(mockMode() ? { "unsloth-studio": previewLogs } : {});
-  const [follow, setFollow] = createSignal(true);
+  const [term, setTerm] = createSignal<import("@xterm/xterm").Terminal>();
   const [drafts, setDrafts] = createSignal<Record<string, Record<string, unknown>>>({});
   const [root, setRoot] = createSignal("");
   const [allConfirm, setAllConfirm] = createSignal(false);
@@ -132,7 +132,6 @@ export default function App() {
   const [detailApp, setDetailApp] = createSignal<AppState | null>(null);
   const [clock, setClock] = createSignal(Date.now() / 1000);
   let dialogInput: HTMLInputElement | undefined;
-  let output: HTMLDivElement | undefined;
   const currentApp = createMemo(() => state().apps.find(a => a.id === active()) ?? null);
   const openIds = () => state().settings.open_tabs;
   const [autarkTab, setAutarkTab] = createSignal(true);
@@ -176,7 +175,6 @@ export default function App() {
   });
   const [version, setVersion] = createSignal("dev");
   createEffect(() => { if (chooser()) queueMicrotask(() => dialogInput?.focus()); });
-  createEffect(() => { logs(); state().busy; if (output && follow()) output.scrollTop = output.scrollHeight; });
   createEffect(() => {
     const app = currentApp();
     if (!app || !working(app.phase)) return;
@@ -185,37 +183,6 @@ export default function App() {
     onCleanup(() => window.clearInterval(id));
   });
   const logs = () => buffers()[active() ?? ""] ?? [];
-  // Typed text for the console line at the end of the log; Enter runs it.
-  const [typed, setTyped] = createSignal("");
-  const runTyped = async (id: string) => {
-    const line = typed().trim();
-    if (!line || state().busy) return;
-    setTyped("");
-    setFollow(true);
-    if (mockMode()) {
-      setBuffers(b => ({ ...b, [id]: [...(b[id] ?? []), `$ ${line}`] }));
-      return;
-    }
-    await run(() => api.runCommand(id, line));
-    output?.focus();
-  };
-  const typeKey = (id: string, event: KeyboardEvent) => {
-    if (state().busy) return;
-    if (event.key === "Enter") {
-      event.preventDefault();
-      void runTyped(id);
-      return;
-    }
-    if (event.key === "Backspace") {
-      event.preventDefault();
-      setTyped(value => value.slice(0, -1));
-      return;
-    }
-    if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      event.preventDefault();
-      setTyped(value => value + event.key);
-    }
-  };
   const miseLogs = () => buffers()["mise.exe"] ?? [];
   // The download script prints "mise download <n>%", so the bar follows real bytes.
   const misePercent = () => {
@@ -817,13 +784,68 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     | { type: "builtin"; path: () => string | null; name: () => string }
     | { type: "marketplace"; root: () => string; id: () => string; appVersion: () => string | null; updateAvailable: () => boolean; latestVersion: () => string | null; upstreamVersion: () => string | null; local: () => boolean; recipeVersion: () => string | null; revealPath: () => void; checkUpdates: () => void };
   type AppMainLinks = { homepage?: () => string | null; license?: () => string | null; preview?: { visible: () => boolean; branch: () => string; disabled: () => boolean; appName: () => string; onRestore: () => void; onRefresh: () => void } };
-  // The log acts as a console: keystrokes collect on the prompt line and Enter runs them.
-const LogPrompt = (props: { text: () => string; busy: () => boolean }) => (
-  <Show when={!props.busy()}><div class="log-prompt" aria-hidden="true"><span class="prompt-mark">$&nbsp;</span>{props.text()}<span class="prompt-cursor">|</span></div></Show>
-);
+  // The output pane is a real shell: the backend keeps a ConPTY session and this
+// element only renders its bytes, so colours, prompts and interactive tools work.
+const AppTerminal = (props: {
+  id: string;
+  onReady: (term: import("@xterm/xterm").Terminal | undefined) => void;
+}) => {
+  let host!: HTMLDivElement;
+  onMount(async () => {
+    const [{ Terminal }, { FitAddon }] = await Promise.all([
+      import("@xterm/xterm"),
+      import("@xterm/addon-fit"),
+    ]);
+    const term = new Terminal({
+      fontFamily: '"Cascadia Mono", Consolas, monospace',
+      fontSize: 12.5,
+      lineHeight: 1.35,
+      cursorBlink: true,
+      scrollback: 5000,
+      theme: {
+        background: "#0c0c0c",
+        foreground: "#d7d7d7",
+        cursor: "#d0aa61",
+        selectionBackground: "#2f2a1e",
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    fit.fit();
+    props.onReady(term);
+    term.onData(data => { if (!mockMode()) void api.writeAppTerminal(props.id, data); });
+    const offOutput = await api.onTerminalOutput(({ app_id, data }) => {
+      if (app_id === props.id) term.write(data);
+    });
+    // Operation logs keep arriving in the same pane: they are lines of the shell.
+    const offLog = await api.onLog(({ app_id, line }) => {
+      if (app_id !== props.id) return;
+      term.writeln(line.replace(/\$e\[/g, "\u001b["));
+    });
+    if (!mockMode()) await api.openAppTerminal(props.id, term.cols, term.rows);
+    const observer = new ResizeObserver(() => {
+      fit.fit();
+      if (mockMode()) return;
+      void api.resizeAppTerminal(props.id, term.cols, term.rows);
+    });
+    observer.observe(host);
+    onCleanup(() => {
+      observer.disconnect();
+      props.onReady(undefined);
+      offOutput();
+      offLog();
+      term.dispose();
+      if (!mockMode()) void api.closeAppTerminal(props.id);
+    });
+  });
+  return <div class="terminal" ref={host} />;
+};
 
 const AppMainPage = (props: {
     id: () => string;
+    terminal?: () => import("@xterm/xterm").Terminal | undefined;
+    onTerminal?: (term: import("@xterm/xterm").Terminal | undefined) => void;
     name: () => string;
     badge: { src: () => string | null; fallback: () => string; hue?: () => number };
     version: AppMainVersion;
@@ -862,14 +884,11 @@ const AppMainPage = (props: {
       <div class="app-tabs" role="tablist">
         <button class={`app-tab ${props.faq().length === 0 || appTab() === "output" ? "active" : ""}`} role="tab" aria-selected={props.faq().length === 0 || appTab() === "output"} onClick={() => setAppTab("output")}>Output</button>
         <Show when={props.faq().length > 0}><button class={`app-tab ${appTab() === "faq" ? "active" : ""}`} role="tab" aria-selected={appTab() === "faq"} onClick={() => setAppTab("faq")}>FAQ</button></Show>
-        <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => void run(() => navigator.clipboard.writeText(logs().join("\n")))}>Copy</button><button class="app-tab app-tab-clear" onClick={() => { setBuffers(b => ({ ...b, [props.id()]: [] })); setFollow(true); }}>Clear</button></Show>
+        <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => { const selected = props.terminal?.()?.getSelection() ?? ""; if (selected) void run(() => navigator.clipboard.writeText(selected)); }}>Copy</button><button class="app-tab app-tab-clear" onClick={() => props.terminal?.()?.clear()}>Clear</button></Show>
       </div>
       <Show when={props.faq().length > 0 && appTab() === "faq"}><section class="faq"><For each={props.faq()}>{item => <details class="faq-item"><summary>{item.question}</summary><p>{item.answer}</p></details>}</For></section></Show>
       <Show when={props.faq().length === 0 || appTab() === "output"}>
-        <section class="output-section"><div class="output-wrap"><div class="output" ref={output} tabindex={0} onKeyDown={event => typeKey(props.id(), event)} onScroll={() => output && setFollow(output.scrollHeight - output.scrollTop - output.clientHeight < 24)}>
-          <Show when={logs().length} fallback={<span class="quiet">Operation output will appear here.</span>}><Index each={logEntriesFor(logs())}>{entry => <Show when={!entry().spacer} fallback={<div class="log-spacer" aria-hidden="true" />}><div class={`log ${lineTone(entry().line)}`}><LogText line={entry().line} /></div></Show>}</Index></Show>
-          <LogPrompt text={typed} busy={() => state().busy} />
-        </div><Show when={!follow() && logs().length}><button class="jump" onClick={() => { if (output) output.scrollTop = output.scrollHeight; setFollow(true); }}>Jump to latest</button></Show></div></section>
+        <section class="output-section"><div class="output-wrap"><div class="output terminal-wrap"><AppTerminal id={props.id()} onReady={props.onTerminal ?? (() => {})} /></div></div></section>
       </Show>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
         <button title={props.metadata.root() + "\\apps\\" + props.metadata.id()} onClick={props.metadata.revealPath}>{`${props.metadata.root()}\\apps\\${props.metadata.id()}`}</button>
@@ -1228,7 +1247,7 @@ const AppMainPage = (props: {
           ...a().actions.map(item => ({ id: item.id, label: () => item.label, className: () => "", visible: () => true, disabled: () => busyApp() || !a().installed, secondary: true, onClick: () => item.confirm ? setPanel(`action:${item.id}`) : void run(() => api.runAction(a().id, item.id)) })),
           { id: "cancel", label: () => "Cancel operation", className: () => "", visible: () => working(p()), disabled: () => false, onClick: () => action("cancel", a()) },
         ];
-        return <Show when={appSettingsOpen() === a().id} fallback={<AppMainPage id={() => a().id} name={() => a().name}
+        return <Show when={appSettingsOpen() === a().id} fallback={<AppMainPage id={() => a().id} terminal={term} onTerminal={setTerm} name={() => a().name}
           badge={{ src: () => a().icon_data, fallback: () => a().id[0]?.toUpperCase() ?? "", hue: () => hue(a().id) }}
           version={{ type: "marketplace", appVersion: () => a().version_app, local: () => a().local, recipeVersion: () => a().version_installed, updateAvailable: () => a().update_available, latestRecipeVersion: () => a().version_latest, newerUpstream: () => upstreamNewer(a()), upstreamVersion: () => resolvedUpstreamVersion(a()), preview: () => a().preview }}
           links={{ homepage: () => a().homepage, license: () => a().license, preview: { visible: () => !!a().preview && a().installed && !a().local, branch: () => a().preview ?? "", disabled: busyApp, appName: () => a().name, onRestore: () => setPanel("restore"), onRefresh: () => reloadAppSource(a()) } }}

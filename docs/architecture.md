@@ -94,7 +94,10 @@ Commands (`invoke`, snake_case args):
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
-| `run_command` | `app_id`, `command` (run through PowerShell in the app folder with the manifest environment) | `State` |
+| `open_app_terminal` | `app_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment) | — |
+| `write_app_terminal` | `app_id`, `data` (keystrokes for the running shell) | — |
+| `resize_app_terminal` | `app_id`, `cols`, `rows` | — |
+| `close_app_terminal` | `app_id` | — |
 | `stop_app` | `app_id` | `State` |
 | `open_app` | `app_id` | `State` |
 | `remove_app` | `app_id`, `confirm: string` | `State` |
@@ -110,7 +113,8 @@ Commands (`invoke`, snake_case args):
 Errors are `{ code, message }` with `code` in `operation_in_progress`, `approval_required`,
 `confirm_required`, `invalid_argument`, `marketplace_missing`, `app_not_found`, `internal`.
 
-Events: `state: State`, `log: { app_id: string, line: string }`.
+Events: `state: State`, `log: { app_id: string, line: string }`,
+`terminal-output: { app_id: string, data: string }`.
 
 ### Types
 
@@ -220,7 +224,8 @@ chrome, no scrollbars on the chrome row.
   with a refresh action, plus the last refresh time.
 - App panel: title row with name and version (`1.2.3` / `1.2.4` with an "update" badge), status line with
   step progress and elapsed time, action row (Install/Update, Start, Stop, Open, Remove), settings fields,
-  output console (monospace, capped height, auto-follow, Clear).
+  output terminal (xterm.js over a ConPTY shell started in the app folder with the manifest
+  environment, same font and selection colours as the rest of the app, Copy and Clear).
 - Empty state: wordmark `autark`, one line of copy, and the `+` chooser trigger.
 - A settings tab (gear icon left of the tab strip) holds root folder, marketplace refresh, "Update all",
   version list per installed app, license/source links.
