@@ -230,11 +230,12 @@ interface State {
   marketplace" instead of a crash.
 - The catalogue follows one channel: `Stable` (the default branch), `Insider` or `Dev`. The choice is
   remembered in `settings.json` as `marketplace_channel` and applied to the shared clone on start, on
-  refresh and before a recipe refresh. Switching channels refreshes the clone and reloads the catalogue;
-  `dev` and `insider` recipes may be unpublished, so production mode asks first (developer mode does not)
-  and the view shows a `preview` pill while a preview channel is active. Developer mode also accepts any
-  branch name, which the marketplace view exposes as a `Branch...` button; the clone then follows that
-  branch until another channel is picked.
+  refresh and before a recipe refresh. The marketplace icon's right-click menu switches the channel and
+  jumps to Built-in, Marketplace or Apps; switching channels refreshes the clone and reloads the
+  catalogue. `dev` and `insider` recipes may be unpublished, so production mode asks inside that menu
+  first (developer mode does not). The marketplace page only shows the active channel, with a `Preview`
+  pill while a preview channel is active. Developer mode also accepts any branch name through the menu's
+  `Custom branch…` item; the clone then follows that branch until another channel is picked.
 - A catalogue channel is not a per-app preview source: previews stay per app, and a broken recipe in the
   catalogue only removes that app from the list.
 - Local apps are never updated from the marketplace. Duplicate ids receive `-2`, `-3`, and later suffixes.
