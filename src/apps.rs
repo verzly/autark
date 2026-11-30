@@ -656,6 +656,15 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn backup_settings(app_dir: &std::path::Path) -> Result<()> {
+    let current = app_dir.join("settings.json");
+    if !current.is_file() {
+        return Ok(());
+    }
+    std::fs::copy(&current, app_dir.join(format!("settings.json.bak-{}", now())))?;
+    Ok(())
+}
+
 /// Rebuilds the catalogue from the marketplace clone plus installed app snapshots.
 pub fn load_catalogue(core: &mut Core) -> Vec<String> {
     let root = core.settings.root_path();
@@ -1153,6 +1162,7 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     ] {
         fs::create_dir_all(app_dir.join(sub))?;
     }
+    backup_settings(&app_dir)?;
     manifest::save_settings(&app_dir, &values)?;
     manifest::snapshot_manifest(&app_dir, &manifest)?;
     // Copy the recipe icon into the app folder so the card keeps it when the
@@ -3009,6 +3019,32 @@ mod pg0_migration_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+#[cfg(test)]
+mod settings_backup_tests {
+    use super::*;
+
+    #[test]
+    fn backup_settings_copies_the_existing_file() {
+        let dir = std::env::temp_dir().join(format!("autark-settings-backup-{}", now()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"port":8890}"#).unwrap();
+        backup_settings(&dir).unwrap();
+        let backups: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("settings.json.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join(&backups[0])).unwrap(),
+            r#"{"port":8890}"#
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 pub fn stop_all(shared: &Shared) {
     // The forced terminal exists to outlive Autark: its processes stay up on quit.
     if shared.plugin_settings().force_terminal_operations {
