@@ -1,7 +1,9 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, Phase, SettingSuggestion, State, TerminalStateEvent } from "./bridge";
+import type { AppSetting, AppState, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
 import { api, mockMode } from "./bridge";
+
+type PromptTheme = Settings["terminal_prompt"];
 
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
 const upstreamInFlight = new Set<string>();
@@ -91,6 +93,12 @@ export default function App() {
   // The shell setting before the current default change: the open consoles still run it
   // until the user presses OK in the terminal menu.
   const [terminalSwitchFrom, setTerminalSwitchFrom] = createSignal<string | null>(null);
+  // The prompt style before the current theme change, for the same open-tab offer.
+  const [terminalThemeSwitchFrom, setTerminalThemeSwitchFrom] = createSignal<string | null>(null);
+  // The Custom prompt editor draft; Save applies it and selects the custom theme.
+  const [promptEditor, setPromptEditor] = createSignal<PromptTheme | null>(null);
+  // Where the terminal menu was when Custom opened, so closing the editor returns there.
+  const [promptEditorAnchor, setPromptEditorAnchor] = createSignal<{ x: number; y: number } | null>(null);
   // The shell picker hangs off the terminal button, opened with a right click.
   const [terminalMenu, setTerminalMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [forceTerminalConfirm, setForceTerminalConfirm] = createSignal(false);
@@ -560,7 +568,7 @@ export default function App() {
   });
   // Open consoles keep the shell they started with. Only an explicit choice replaces
   // them, and only while they are idle; a running job is left alone.
-  const applyTerminalTypeToTabs = async () => {
+  const applyTerminalSwitchToTabs = async (label: string) => {
     if (mockMode()) { setTerminalNotice("Preview terminals keep their shell."); return; }
     const handles = terminalHandles();
     let updated = 0;
@@ -581,9 +589,57 @@ export default function App() {
         setRequestError(errText(error));
       }
     }
-    if (updated > 0) setTerminalNotice(`${updated} terminal switched to the new default shell.`);
+    if (updated > 0) setTerminalNotice(`${updated} terminal switched to ${label}.`);
     // Keep the warning when a running job refused the switch so it can be retried.
-    if (!failed) setTerminalSwitchFrom(null);
+    if (!failed) { setTerminalSwitchFrom(null); setTerminalThemeSwitchFrom(null); }
+  };
+  const applyTerminalTypeToTabs = () => applyTerminalSwitchToTabs("the new default shell");
+  const applyTerminalThemeToTabs = () => applyTerminalSwitchToTabs("the new prompt style");
+  const setTerminalTheme = (terminal_theme: string) => {
+    const previous = state().settings.terminal_theme;
+    const settings = { ...state().settings, terminal_theme };
+    if (mockMode()) { setState(s => ({ ...s, settings })); return; }
+    void run(async () => {
+      const next = await api.saveSettings(settings);
+      const pending = terminalThemeSwitchFrom();
+      if (terminal_theme === pending) setTerminalThemeSwitchFrom(null);
+      else if (!pending && terminal_theme !== previous && terminalSessions.size > 0) setTerminalThemeSwitchFrom(previous);
+      return next;
+    });
+  };
+  const openPromptEditor = () => {
+    setPromptEditorAnchor(terminalMenu());
+    setTerminalMenu(null);
+    setPromptEditor({ ...state().settings.terminal_prompt });
+  };
+  const closePromptEditor = () => {
+    setPromptEditor(null);
+    const anchor = promptEditorAnchor();
+    setPromptEditorAnchor(null);
+    if (anchor) setTerminalMenu(anchor);
+  };
+  const updatePromptDraft = (patch: Partial<PromptTheme>) =>
+    setPromptEditor(draft => draft ? { ...draft, ...patch } : draft);
+  const savePromptTheme = (draft: PromptTheme) => {
+    const previous = state().settings.terminal_theme;
+    const settings = { ...state().settings, terminal_theme: "custom", terminal_prompt: draft };
+    closePromptEditor();
+    if (mockMode()) {
+      setState(s => ({ ...s, settings }));
+      if (terminalSessions.size > 0) {
+        setTerminalThemeSwitchFrom(previous);
+        setTerminalNotice("Custom prompt saved. Open the terminal menu to update open tabs.");
+      }
+      return;
+    }
+    void run(async () => {
+      const next = await api.saveSettings(settings);
+      if (terminalSessions.size > 0) {
+        setTerminalThemeSwitchFrom(previous);
+        setTerminalNotice("Custom prompt saved. Open the terminal menu to update open tabs.");
+      }
+      return next;
+    });
   };
   const setTerminal = (terminal: string) => {
     const previous = state().settings.terminal;
@@ -1278,6 +1334,11 @@ const AppMainPage = (props: {
           <Show when={missing()}><small>not found</small></Show>
         </button>;
       };
+      const themePick = (value: string, label: string) =>
+        <button role="menuitemradio" aria-checked={state().settings.terminal_theme === value} onMouseDown={e => e.stopPropagation()} onClick={() => setTerminalTheme(value)}>
+          <span class="terminal-menu-check">{state().settings.terminal_theme === value ? "\u2713" : ""}</span>
+          <span>{label}</span>
+        </button>;
 
       return <div class="terminal-menu" role="menu" aria-label="Terminal shell" style={{ left: `${menu().x}px`, top: `${menu().y}px` }} onMouseDown={e => e.stopPropagation()}>
         <span class="terminal-menu-head">Terminal</span>
@@ -1294,6 +1355,20 @@ const AppMainPage = (props: {
         {pick("bash", "bash")}
         <small class="terminal-menu-note">System default uses bash when git is installed.</small>
         <div class="terminal-menu-sep" />
+        <span class="terminal-menu-head">Prompt</span>
+        <Show when={terminalThemeSwitchFrom()}>
+          <div class="terminal-switch-warning" role="status">
+            <p>Prompt style changed. Open tabs keep their previous prompt.</p>
+            <div><button class="button primary" onClick={() => void applyTerminalThemeToTabs()}>Update open tabs</button></div>
+          </div>
+        </Show>
+        {themePick("shell", "Shell default")}
+        {themePick("autark", "Autark theme")}
+        <button role="menuitemradio" aria-checked={state().settings.terminal_theme === "custom"} onMouseDown={e => e.stopPropagation()} onClick={() => openPromptEditor()}>
+          <span class="terminal-menu-check">{state().settings.terminal_theme === "custom" ? "\u2713" : ""}</span>
+          <span>Custom…</span>
+        </button>
+        <div class="terminal-menu-sep" />
         <button role="menuitemcheckbox" aria-checked={state().settings.force_terminal_operations} onClick={() => state().settings.force_terminal_operations ? setForceTerminal(false) : setForceTerminalConfirm(true)}>
           <span class="terminal-menu-check">{state().settings.force_terminal_operations ? "\u2713" : ""}</span>
           <span>Force this terminal for operations</span>
@@ -1307,6 +1382,40 @@ const AppMainPage = (props: {
         </Show>
       </div>;
     }}</Show>
+    <Show when={promptEditor()}>{draft => (
+      <div class="backdrop" tabIndex={-1} onKeyDown={e => { if (e.key === "Escape") closePromptEditor(); }} onClick={e => { if (e.target === e.currentTarget) closePromptEditor(); }}>
+        <div class="dialog prompt-editor" role="dialog" aria-modal="true" aria-labelledby="prompt-editor-title">
+          <div class="dialog-title">
+            <div><span class="eyebrow">TERMINAL</span><h2 id="prompt-editor-title">Custom prompt</h2></div>
+            <button class="icon-button" aria-label="Close prompt editor" onClick={() => closePromptEditor()}><Icon name="close" /></button>
+          </div>
+          <div class="prompt-grid">
+            <label class="field"><span>Symbol</span><div class="field-control"><input class="search" maxLength={3} value={draft().symbol} onInput={e => updatePromptDraft({ symbol: e.currentTarget.value })} /></div></label>
+            <label class="field"><span>User colour</span><div class="field-control color-field"><input type="color" value={draft().user_color} onInput={e => updatePromptDraft({ user_color: e.currentTarget.value })} /><code>{draft().user_color}</code></div></label>
+            <label class="field"><span>Path colour</span><div class="field-control color-field"><input type="color" value={draft().path_color} onInput={e => updatePromptDraft({ path_color: e.currentTarget.value })} /><code>{draft().path_color}</code></div></label>
+            <label class="field"><span>Symbol colour</span><div class="field-control color-field"><input type="color" value={draft().symbol_color} onInput={e => updatePromptDraft({ symbol_color: e.currentTarget.value })} /><code>{draft().symbol_color}</code></div></label>
+          </div>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={draft().blank_line} onChange={e => updatePromptDraft({ blank_line: e.currentTarget.checked })} /><span><b>Blank line before the prompt</b></span></label>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={draft().symbol_new_line} onChange={e => updatePromptDraft({ symbol_new_line: e.currentTarget.checked })} /><span><b>Symbol on its own line</b></span></label>
+          <div class="prompt-preview-block">
+            <span class="eyebrow">PREVIEW</span>
+            <div class="prompt-preview">
+              <Show when={draft().blank_line}><div>&nbsp;</div></Show>
+              <div>
+                <span style={{ color: draft().user_color }}>dev@DEV-PC</span>{" "}
+                <span style={{ color: draft().path_color }}>D:\program\Autark</span>
+                <Show when={!draft().symbol_new_line}> <span style={{ color: draft().symbol_color }}>{draft().symbol.trim() || "$"}</span></Show>
+              </div>
+              <Show when={draft().symbol_new_line}><div><span style={{ color: draft().symbol_color }}>{draft().symbol.trim() || "$"}</span></div></Show>
+            </div>
+          </div>
+          <div class="prompt-editor-actions">
+            <button class="button" onClick={() => closePromptEditor()}>Cancel</button>
+            <button class="button primary" onClick={() => savePromptTheme(draft())}>Save</button>
+          </div>
+        </div>
+      </div>
+    )}</Show>
     <main class="card">
       <Show when={setupRequired() || miseScreen()} fallback={<>
       <Show when={settingsOpen()}><section class="settings-view">

@@ -8,6 +8,8 @@ use std::process::{Child, Command, Stdio};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::settings::PromptTheme;
+
 const SESSION_PREFIX: &str = "Autark/console";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -430,7 +432,112 @@ pub fn kill_process_tree(pid: u32) {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-pub fn bootstrap(shell: &str, exe: &Path, session_id: &str, _root: &Path) -> Result<PathBuf> {
+
+fn rgb(hex: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    let hex = hex.trim();
+    if hex.len() == 7 && hex.starts_with('#') {
+        let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+        if let (Some(r), Some(g), Some(b)) = (channel(1..3), channel(3..5), channel(5..7)) {
+            return (r, g, b);
+        }
+    }
+    fallback
+}
+
+fn sh_colour(hex: &str, fallback: (u8, u8, u8)) -> String {
+    let (r, g, b) = rgb(hex, fallback);
+    format!("\\[\\e[38;2;{r};{g};{b}m\\]")
+}
+
+fn cmd_colour(hex: &str, fallback: (u8, u8, u8)) -> String {
+    let (r, g, b) = rgb(hex, fallback);
+    format!("$E[38;2;{r};{g};{b}m")
+}
+
+fn ps_colour(hex: &str, fallback: (u8, u8, u8)) -> String {
+    let (r, g, b) = rgb(hex, fallback);
+    format!("$([char]27)[38;2;{r};{g};{b}m")
+}
+
+fn prompt_symbol(style: &PromptTheme) -> &str {
+    let symbol = style.symbol.trim();
+    if symbol.is_empty() { "$" } else { symbol }
+}
+
+/// The bash/sh PS1 body. Single quotes around it in the rc file keep the prompt escapes.
+fn sh_prompt(style: &PromptTheme) -> String {
+    let mut prompt = String::new();
+    if style.blank_line {
+        prompt.push_str("\\n");
+    }
+    prompt.push_str(&sh_colour(&style.user_color, (0, 205, 0)));
+    prompt.push_str("\\u@\\h\\[\\e[0m\\] ");
+    prompt.push_str(&sh_colour(&style.path_color, (122, 162, 247)));
+    prompt.push_str("\\w\\[\\e[0m\\]");
+    prompt.push_str(if style.symbol_new_line { "\\n" } else { " " });
+    prompt.push_str(&sh_colour(&style.symbol_color, (255, 255, 255)));
+    if prompt_symbol(style) == "$" {
+        prompt.push_str("\\$");
+    } else {
+        prompt.push_str(prompt_symbol(style));
+    }
+    prompt.push_str("\\[\\e[0m\\] ");
+    prompt
+}
+
+/// cmd reads PROMPT from the environment; the app sets it, so no batch escaping is needed.
+pub fn cmd_prompt(session_id: &str, prompt: Option<&PromptTheme>) -> String {
+    let marker = format!("$E]6973;R;{session_id}\x07");
+    let Some(style) = prompt else { return format!("{marker}$P$G"); };
+    // cmd already emits a newline before its prompt; moving up removes the blank row when
+    // the user turns it off. With `blank_line` on, that inherited newline is the blank row.
+    let mut out = marker;
+    if !style.blank_line {
+        out.push_str("$E[1A");
+    }
+    out.push_str(&cmd_colour(&style.user_color, (0, 205, 0)));
+    // PROMPT from the environment is printed literally: %VAR% is not expanded there.
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    out.push_str(&format!("{user}@{host}$E[0m "));
+    out.push_str(&cmd_colour(&style.path_color, (122, 162, 247)));
+    out.push_str("$P$E[0m");
+    out.push_str(if style.symbol_new_line { "$EE" } else { " " });
+    out.push_str(&cmd_colour(&style.symbol_color, (255, 255, 255)));
+    if prompt_symbol(style) == "$" {
+        out.push_str("$$");
+    } else {
+        out.push_str(prompt_symbol(style));
+    }
+    out.push_str("$E[0m ");
+    out
+}
+
+fn ps_prompt(style: &PromptTheme) -> String {
+    let mut text = String::from("\"");
+    if style.blank_line {
+        text.push_str("`n");
+    }
+    text.push_str(&ps_colour(&style.user_color, (0, 205, 0)));
+    text.push_str("$env:USERNAME@$env:COMPUTERNAME$([char]27)[0m ");
+    text.push_str(&ps_colour(&style.path_color, (122, 162, 247)));
+    text.push_str("$($executionContext.SessionState.Path.CurrentLocation)$([char]27)[0m");
+    text.push_str(if style.symbol_new_line { "`n" } else { " " });
+    text.push_str(&ps_colour(&style.symbol_color, (255, 255, 255)));
+    for ch in prompt_symbol(style).chars() {
+        match ch {
+            '`' => text.push_str("``"),
+            '$' => text.push_str("`$"),
+            '"' => text.push_str("`\""),
+            _ => text.push(ch),
+        }
+    }
+    text.push_str("$([char]27)[0m ");
+    text.push('"');
+    text
+}
+
+pub fn bootstrap(shell: &str, exe: &Path, session_id: &str, _root: &Path, prompt: Option<&PromptTheme>) -> Result<PathBuf> {
     let base = session_dir(session_id)?;
     fs::create_dir_all(&base)?;
     let to_bash = |path: &Path| {
@@ -450,39 +557,45 @@ pub fn bootstrap(shell: &str, exe: &Path, session_id: &str, _root: &Path) -> Res
                 session_id
             );
             let alias = format!("alias autark-console={}", quote(&invocation));
+            // A themed shell gets the configured PS1; shell default keeps the native one.
+            let themed = prompt.map(|style| {
+                let body = sh_prompt(style).replace('\'', "'\\''");
+                format!("PS1='{body}'\n")
+            });
             // The prompt marker tells the launcher the shell is idle and the rc file has run;
             // PS0 marks the moment a typed command starts, before its output can look idle.
             if shell == "bash" {
                 let history = BASH_HISTORY.replace("__HIST__", &to_bash(&base.join("history.pending")));
                 ("session.bash", format!(
-                    "{alias}\n{history}PS1=\"${{PS1}}\\[\\e]6973;R;{session_id}\\a\\]\"\nPS0=\"\\[\\e]6973;C;{session_id}\\a\\]\"\n"
+                    "{alias}\n{history}{}PS1=\"${{PS1}}\\[\\e]6973;R;{session_id}\\a\\]\"\nPS0=\"\\[\\e]6973;C;{session_id}\\a\\]\"\n",
+                    themed.unwrap_or_default()
                 ))
             } else {
                 ("session.sh", format!(
-                    "{alias}\nPS1=\"${{PS1}}\x1b]6973;R;{session_id}\x07\"\n"
+                    "{alias}\n{}PS1=\"${{PS1}}\\[\\e]6973;R;{session_id}\\a\\]\"\n",
+                    themed.unwrap_or_default()
                 ))
             }
         }
         "cmd" => {
-            // cmd has no prompt hook, but PROMPT expands $E to ESC and keeps a raw BEL,
-            // so the same ready marker works. No helper runs before the first takeover.
-            // The app PATH excludes System32, so doskey must be addressed absolutely.
             let invocation = format!(
                 "call \"{}\" --console-helper {} --gate",
                 exe.to_string_lossy(),
                 session_id
             );
-            let prompt = format!("$E]6973;R;{session_id}$P$G");
             ("session.cmd", format!(
-                "@echo off\r\n\"%SystemRoot%\\System32\\doskey.exe\" autark-console={invocation} $*\r\nset PROMPT={prompt}\r\n"
+                "@echo off\r\n\"%SystemRoot%\\System32\\doskey.exe\" autark-console={invocation} $*\r\n"
             ))
         }
         _ => {
-            // Windows PowerShell 5.1 has no `e escape, so the marker builds ESC and BEL
-            // from [char]27 and [char]7 instead.
+            let prompt_text = match prompt {
+                Some(style) => ps_prompt(style),
+                None => "if ($global:__autarkPrompt) { & $global:__autarkPrompt } else { \"PS $($executionContext.SessionState.Path.CurrentLocation)> \" }".to_string(),
+            };
             let template = POWERSHELL_BOOTSTRAP
                 .replace("__EXE__", &exe.to_string_lossy().replace('\'', "''"))
                 .replace("__SESSION__", session_id)
+                .replace("__PROMPT__", &prompt_text)
                 .replace("__HISTORY__", &format!("{session_id}\\history.pending"));
             ("session.ps1", template)
         }
@@ -496,7 +609,7 @@ pub fn bootstrap(shell: &str, exe: &Path, session_id: &str, _root: &Path) -> Res
 // shell's own history without typing anything into the console.
 const BASH_HISTORY: &str = "__autark_hist() {\n  local __autark_file='__HIST__'\n  if [ -s \"$__autark_file\" ]; then\n    while IFS= read -r __autark_line; do history -s \"$__autark_line\"; done < \"$__autark_file\"\n    : > \"$__autark_file\"\n  fi\n}\ncase \"$PROMPT_COMMAND\" in *__autark_hist*) ;; *) PROMPT_COMMAND=\"__autark_hist${PROMPT_COMMAND:+; $PROMPT_COMMAND}\" ;; esac\n";
 
-const POWERSHELL_BOOTSTRAP: &str = "if (-not $global:__autarkPrompt) { $global:__autarkPrompt = $function:prompt }\nfunction global:autark-console { Start-Process -FilePath '__EXE__' -ArgumentList @('--console-helper', '__SESSION__', '--gate') -NoNewWindow -Wait }\nfunction global:prompt {\n  try { $__autark_hist = Join-Path $env:AUTARK_CONSOLE_BASE '__HISTORY__'; if (Test-Path -LiteralPath $__autark_hist) { Get-Content -LiteralPath $__autark_hist | ForEach-Object { [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($_) }; Clear-Content -LiteralPath $__autark_hist } } catch { }\n  $text = if ($global:__autarkPrompt) { & $global:__autarkPrompt } else { \"PS $($executionContext.SessionState.Path.CurrentLocation)> \" }\n  \"$text$([char]27)]6973;R;$env:AUTARK_SESSION$([char]7)\"\n}\n";
+const POWERSHELL_BOOTSTRAP: &str = "if (-not $global:__autarkPrompt) { $global:__autarkPrompt = $function:prompt }\nfunction global:autark-console { Start-Process -FilePath '__EXE__' -ArgumentList @('--console-helper', '__SESSION__', '--gate') -NoNewWindow -Wait }\nfunction global:prompt {\n  try { $__autark_hist = Join-Path $env:AUTARK_CONSOLE_BASE '__HISTORY__'; if (Test-Path -LiteralPath $__autark_hist) { Get-Content -LiteralPath $__autark_hist | ForEach-Object { [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($_) }; Clear-Content -LiteralPath $__autark_hist } } catch { }\n  $text = __PROMPT__\n  \"$text$([char]27)]6973;R;$env:AUTARK_SESSION$([char]7)\"\n}\n";
 
 /// Queue one line for the shell's own history; the prompt hook consumes it.
 pub fn append_history(session_id: &str, line: &str) -> Result<()> {
@@ -528,4 +641,61 @@ unsafe extern "system" {
     fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    fn style() -> PromptTheme {
+        PromptTheme {
+            blank_line: true,
+            symbol_new_line: true,
+            symbol: "$".to_string(),
+            user_color: "#00cd00".to_string(),
+            path_color: "#7aa2f7".to_string(),
+            symbol_color: "#ffffff".to_string(),
+        }
+    }
+
+    #[test]
+    fn prompt_parts_follow_the_theme() {
+        let style = style();
+        let sh = sh_prompt(&style);
+        assert!(sh.starts_with("\\n"));
+        assert!(sh.contains("\\$"));
+        let ps = ps_prompt(&style);
+        assert!(ps.starts_with("\"`n"));
+        assert!(ps.contains("`$"));
+        let cmd = cmd_prompt("session", Some(&style));
+        assert!(cmd.contains("$EE") && cmd.contains("$$"));
+        assert!(!cmd.contains("%USERNAME%"));
+        assert!(!cmd.contains("$E[1A"));
+    }
+
+    #[test]
+    fn bootstrap_uses_the_custom_prompt() {
+        let id = "7475d504-0c73-4cb9-bf7c-766e27061cf6";
+        let root = std::env::temp_dir().join("autark-prompt-test");
+        let style = style();
+        let bash = bootstrap("bash", Path::new("C:\\autark.exe"), id, &root, Some(&style)).unwrap();
+        let text = fs::read_to_string(&bash).unwrap();
+        assert!(text.contains("PS1='\\n"));
+        assert!(!text.contains("AUTARK_THEME"));
+        let sh = bootstrap("sh", Path::new("C:\\autark.exe"), id, &root, Some(&style)).unwrap();
+        assert!(fs::read_to_string(&sh).unwrap().contains("PS1='\\n"));
+        let ps = bootstrap("powershell", Path::new("C:\\autark.exe"), id, &root, Some(&style)).unwrap();
+        let text = fs::read_to_string(&ps).unwrap();
+        assert!(text.contains("$text = \"`n"));
+        assert!(!text.contains("__PROMPT__"));
+        let cmd = bootstrap("cmd", Path::new("C:\\autark.exe"), id, &root, Some(&style)).unwrap();
+        assert!(!fs::read_to_string(&cmd).unwrap().contains("set PROMPT"));
+        let _ = fs::remove_dir_all(session_dir(id).unwrap());
+    }
+
+    #[test]
+    fn bad_colours_fall_back() {
+        assert_eq!(rgb("nope", (1, 2, 3)), (1, 2, 3));
+        assert_eq!(rgb("#010203", (9, 9, 9)), (1, 2, 3));
+    }
 }
