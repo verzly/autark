@@ -4,10 +4,7 @@ param(
     [ValidateSet('Prepare', 'ValidateNext', 'ValidateTag')]
     [string]$Mode,
 
-    [string]$Tag,
-
-    [ValidateSet('auto', 'patch', 'minor', 'major')]
-    [string]$Bump = 'auto'
+    [string]$Tag
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,17 +73,8 @@ function Get-LockPackageStanza {
 
 function Get-NextCalverVersion {
     param(
-        [Parameter(Mandatory)][datetime]$UtcDate,
-        [Parameter(Mandatory)][string]$Bump
+        [Parameter(Mandatory)][datetime]$UtcDate
     )
-
-    if ($Bump -eq 'major') {
-        return '{0}.1.0' -f ($UtcDate.Year + 1)
-    }
-    if ($Bump -eq 'minor') {
-        $nextMonth = $UtcDate.AddMonths(1)
-        return '{0}.{1}.0' -f $nextMonth.Year, $nextMonth.Month
-    }
 
     $tags = @(& git tag --list)
     if ($LASTEXITCODE -ne 0) { throw "git tag --list failed: $LASTEXITCODE" }
@@ -153,7 +141,7 @@ try {
         throw "Cargo version '$manifestVersion' is not a valid CalVer version (YYYY.M.patch, with an unpadded month)."
     }
 
-    $nextVersion = Get-NextCalverVersion -UtcDate ([datetime]::UtcNow) -Bump $Bump
+    $nextVersion = Get-NextCalverVersion -UtcDate ([datetime]::UtcNow)
 
     switch ($Mode) {
         'Prepare' {

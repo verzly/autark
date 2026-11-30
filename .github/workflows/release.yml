@@ -5,16 +5,6 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      bump:
-        description: CalVer bump
-        type: choice
-        options:
-          - auto
-          - patch
-          - minor
-          - major
-        default: auto
 
 permissions:
   contents: write
@@ -52,12 +42,11 @@ jobs:
         shell: pwsh
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          BUMP: ${{ inputs.bump || 'auto' }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-          $version = & ./scripts/calver.ps1 -Mode Prepare -Bump $env:BUMP
+          $version = & ./scripts/calver.ps1 -Mode Prepare
           if (-not $version -or $version.Count -ne 1) {
             throw 'CalVer preparation did not return exactly one version.'
           }
@@ -86,12 +75,11 @@ jobs:
         env:
           RELEASE_EVENT: ${{ github.event_name }}
           RELEASE_REF: ${{ github.ref_name }}
-          BUMP: ${{ inputs.bump || 'auto' }}
         run: |
           if ($env:RELEASE_EVENT -eq 'push') {
             $version = & ./scripts/calver.ps1 -Mode ValidateTag -Tag $env:RELEASE_REF
           } else {
-            $version = & ./scripts/calver.ps1 -Mode ValidateNext -Bump $env:BUMP
+            $version = & ./scripts/calver.ps1 -Mode ValidateNext
           }
 
           if (-not $version -or $version.Count -ne 1) {
