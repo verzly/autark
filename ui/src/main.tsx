@@ -102,6 +102,10 @@ export default function App() {
   // The shell picker hangs off the terminal button, opened with a right click.
   const [terminalMenu, setTerminalMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [forceTerminalConfirm, setForceTerminalConfirm] = createSignal(false);
+  // The marketplace picker hangs off the marketplace icon, opened with a right click.
+  const [marketplaceMenu, setMarketplaceMenu] = createSignal<{ x: number; y: number } | null>(null);
+  const [pendingChannel, setPendingChannel] = createSignal<"insider" | "dev" | null>(null);
+  const closeMarketplaceMenu = () => { setMarketplaceMenu(null); setPendingChannel(null); };
   const [busy, setBusy] = createSignal(false);
   const [buffers, setBuffers] = createSignal<Record<string, string[]>>(mockMode() ? { "unsloth-studio": previewLogs } : {});
   const [terminalIds, setTerminalIds] = createSignal<string[]>([]);
@@ -566,6 +570,18 @@ export default function App() {
     window.addEventListener("keydown", escape);
     onCleanup(() => { clearTimeout(timer); window.removeEventListener("mousedown", close); window.removeEventListener("keydown", escape); });
   });
+  createEffect(() => {
+    if (!marketplaceMenu()) return;
+    // A click inside keeps the menu open so an Insider or Dev switch can be confirmed here.
+    const close = (event: MouseEvent) => {
+      if ((event.target as HTMLElement | null)?.closest(".marketplace-menu")) return;
+      closeMarketplaceMenu();
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") closeMarketplaceMenu(); };
+    const timer = setTimeout(() => window.addEventListener("mousedown", close), 0);
+    window.addEventListener("keydown", escape);
+    onCleanup(() => { clearTimeout(timer); window.removeEventListener("mousedown", close); window.removeEventListener("keydown", escape); });
+  });
   // Open consoles keep the shell they started with. Only an explicit choice replaces
   // them, and only while they are idle; a running job is left alone.
   const applyTerminalSwitchToTabs = async (label: string) => {
@@ -752,6 +768,10 @@ export default function App() {
   const reveal = (target: "root" | "marketplace" | "app" | "settings", id?: string) => { if (!mockMode()) void api.revealPath(target, id).catch(e => setRequestError(errText(e))); };
   const refresh = () => mockMode() ? undefined : void run(() => api.refreshMarketplace());
   const marketplaceChannel = () => state().settings.marketplace_channel || "stable";
+  const channelLabel = () => {
+    const channel = marketplaceChannel();
+    return channel === "stable" ? "Stable" : channel === "insider" ? "Insider" : channel === "dev" ? "Dev" : channel;
+  };
   const CHANNEL_VALUES = ["", "insider", "dev"];
   const customChannel = () => {
     const channel = state().settings.marketplace_channel;
@@ -764,19 +784,25 @@ export default function App() {
     if (!value) return;
     setChannel(value);
   };
-  const setChannel = (channel: string) => {
+  const setChannel = (channel: string, confirmed = false): boolean => {
     const target = channel === "stable" ? "" : channel;
-    if (target === (state().settings.marketplace_channel || "")) return;
-    // A preview catalogue can carry unpublished recipes; developer mode skips the warning.
-    if (target && !state().settings.marketplace_channel && !state().settings.developer_mode) {
-      const accepted = window.confirm("The Insider and Dev catalogues carry recipes that are not published yet. They can install or update apps with unfinished changes. Continue?");
-      if (!accepted) return;
+    if (target === (state().settings.marketplace_channel || "")) {
+      setPendingChannel(null);
+      return true;
     }
+    // A preview catalogue can carry unpublished recipes; developer mode skips the warning.
+    // The warning is rendered inside the marketplace menu, not in a browser dialog.
+    if (!confirmed && target && !state().settings.marketplace_channel && !state().settings.developer_mode) {
+      setPendingChannel(target === "insider" || target === "dev" ? target : null);
+      return false;
+    }
+    setPendingChannel(null);
     if (mockMode()) {
       setState(s => ({ ...s, settings: { ...s.settings, marketplace_channel: target }, marketplace: { ...s.marketplace, source: target } }));
-      return;
+      return true;
     }
     void run(() => api.setMarketplaceChannel(target, true));
+    return true;
   };
   const doUpdateAll = () => {
     if (mockMode()) return;
@@ -1295,10 +1321,17 @@ const AppMainPage = (props: {
           setSettingsOpen(false); setActive(target); setChooser(false); setAppSettingsOpen(null);
         }
       }}><Icon name="menu" /></button>
-      <button class={`add-tab marketplace-tab ${chooser() ? "selected" : ""}`} aria-label="Open marketplace" aria-pressed={chooser()} onClick={() => (chooser() ? hideChooser() : showChooser())}><Icon name="gridPlus" /></button>
+      <button class={`add-tab marketplace-tab ${chooser() ? "selected" : ""}`} aria-label="Open marketplace" title="Open the marketplace (right click to pick a section or catalogue)" aria-pressed={chooser()} onClick={() => (chooser() ? hideChooser() : showChooser())} onContextMenu={e => {
+        e.preventDefault();
+        if (marketplaceMenu()) { closeMarketplaceMenu(); return; }
+        const rect = e.currentTarget.getBoundingClientRect();
+        setTerminalMenu(null); setForceTerminalConfirm(false);
+        setMarketplaceMenu({ x: rect.left, y: rect.bottom + 6 });
+      }}><Icon name="gridPlus" /></button>
       <button class="add-tab terminal-launch" aria-label="Open terminal" title="Open the Autark terminal (right click to pick the shell)" onClick={openTerminal} onContextMenu={e => {
         e.preventDefault();
         const rect = e.currentTarget.getBoundingClientRect();
+        if (marketplaceMenu()) closeMarketplaceMenu();
         setTerminalMenu(terminalMenu() ? null : { x: rect.left, y: rect.bottom + 6 });
       }}>&gt;_</button>
       <div class="tabs" role="tablist" aria-label="Open apps">
@@ -1378,6 +1411,42 @@ const AppMainPage = (props: {
           <div class="terminal-menu-confirm">
             <p>Every command, an app start included, opens its own window and keeps it open after Autark exits. Autark cannot show that output in its log, a multi-step install opens several windows, and closing a window before the command finishes marks the operation failed.</p>
             <div><button class="button" onClick={() => setForceTerminalConfirm(false)}>Cancel</button><button class="button primary" onClick={() => { setForceTerminalConfirm(false); setForceTerminal(true); }}>Enable</button></div>
+          </div>
+        </Show>
+      </div>;
+    }}</Show>
+    <Show when={marketplaceMenu()}>{menu => {
+      const browse = (value: "builtin" | "marketplace" | "local", label: string, disabled = false) =>
+        <button role="menuitemradio" aria-checked={marketFilter() === value} disabled={disabled} onMouseDown={e => e.stopPropagation()} onClick={() => { if (disabled) return; setMarketFilter(value); if (!chooser()) showChooser(); closeMarketplaceMenu(); }}>
+          <span class="terminal-menu-check">{marketFilter() === value ? "\u2713" : ""}</span>
+          <span>{label}</span>
+          <Show when={disabled}><small>off</small></Show>
+        </button>;
+      const catalogue = (value: string, label: string) =>
+        <button role="menuitemradio" aria-checked={marketplaceChannel() === value} onMouseDown={e => e.stopPropagation()} onClick={() => { if (setChannel(value)) closeMarketplaceMenu(); }}>
+          <span class="terminal-menu-check">{marketplaceChannel() === value ? "\u2713" : ""}</span>
+          <span>{label}</span>
+        </button>;
+      return <div class="terminal-menu marketplace-menu" role="menu" aria-label="Marketplace" style={{ left: `${menu().x}px`, top: `${menu().y}px` }} onMouseDown={e => e.stopPropagation()}>
+        <span class="terminal-menu-head">Sections</span>
+        {browse("builtin", "Built-in")}
+        {browse("marketplace", "Marketplace")}
+        {browse("local", "Apps", !state().settings.experimental_local_apps)}
+        <div class="terminal-menu-sep" />
+        <span class="terminal-menu-head">Catalogue</span>
+        {catalogue("stable", "Stable")}
+        {catalogue("insider", "Insider")}
+        {catalogue("dev", "Dev")}
+        <Show when={state().settings.developer_mode}>
+          <button role="menuitem" onMouseDown={e => e.stopPropagation()} onClick={() => { closeMarketplaceMenu(); pickBranch(); }}>
+            <span class="terminal-menu-check">{customChannel() ? "\u2713" : ""}</span>
+            <span>Custom branch…</span>
+          </button>
+        </Show>
+        <Show when={pendingChannel()}>
+          <div class="terminal-switch-warning" role="status">
+            <p>The Insider and Dev catalogues carry recipes that are not published yet. They can install or update apps with unfinished changes. Continue?</p>
+            <div><button class="button" onClick={() => setPendingChannel(null)}>Cancel</button><button class="button primary" onClick={() => { const target = pendingChannel(); closeMarketplaceMenu(); if (target) setChannel(target, true); }}>Continue</button></div>
           </div>
         </Show>
       </div>;
@@ -1499,7 +1568,7 @@ const AppMainPage = (props: {
       </section></Show>
       <Show when={chooser()}><section class="marketplace-view" onKeyDown={chooserKeys}>
          <div class="marketplace-heading"><button class="back-button" onClick={hideChooser}>← back to homepage</button><div><span class="eyebrow">MARKETPLACE</span><h1>Add an app</h1></div><div class="marketplace-tools"><input ref={dialogInput} class="search" aria-label="Search marketplace apps" placeholder="Search apps..." value={search()} onInput={e => { setSearch(e.currentTarget.value); setSelected(0); }} /><Show when={marketFilter() === "marketplace"}><button class="button" disabled={state().busy || state().marketplace.refreshing} onClick={refresh}>{state().marketplace.refreshing ? "Refreshing..." : "Reload marketplace"}</button></Show><Show when={marketFilter() === "local" && state().settings.experimental_local_apps}><button class="button" disabled={busy()} onClick={addLocalApp}>Add local app</button></Show><Show when={state().marketplace.last_refresh && marketFilter() === "marketplace"}><small>Last refreshed {new Date(state().marketplace.last_refresh! * 1000).toLocaleString()}</small></Show></div></div>
-          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show><span class="channel-picker"><For each={[{ value: "stable", label: "Stable" }, { value: "insider", label: "Insider" }, { value: "dev", label: "Dev" }]}>{(entry) => <button class={`market-filter ${marketplaceChannel() === entry.value ? "active" : ""}`} aria-pressed={marketplaceChannel() === entry.value} disabled={state().marketplace.refreshing} title={entry.value === "stable" ? "Default catalogue" : `${entry.label} catalogue, not published`} onClick={() => setChannel(entry.value)}>{entry.label}</button>}</For><Show when={state().settings.developer_mode}><button class={`market-filter ${customChannel() ? "active" : ""}`} aria-pressed={Boolean(customChannel())} disabled={state().marketplace.refreshing} title="Follow any marketplace branch" onClick={pickBranch}>{customChannel() || "Branch..."}</button></Show><Show when={marketplaceChannel() !== "stable"}><span class="preview-pill">preview</span></Show></span></div>
+          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show><span class="channel-current" title={`Catalogue: ${channelLabel()}`}><span class="channel-name">{channelLabel()}</span><Show when={marketplaceChannel() !== "stable"}><span class="preview-pill">Preview</span></Show></span></div>
 
           <Show when={marketFilter() === "marketplace"}>
            <Show when={state().marketplace.exists} fallback={<div class="marketplace-load"><p>Marketplace has not been loaded.</p><button class="button primary" disabled={state().marketplace.refreshing} onClick={refresh}>Load marketplace</button></div>}>
