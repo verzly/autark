@@ -298,10 +298,19 @@ body.is-loading{overflow:hidden}
 .action-menu-item:hover:not(:disabled){background:#242424}
 .action-menu-item:disabled{color:var(--faint);cursor:default}
 
-/* The output pane is a real terminal; it keeps the log's width and fills down to the footer. */
+/* The output pane hosts the persistent shell without changing its viewport bounds. */
 .terminal-wrap{position:relative;flex:1 1 auto;height:auto;min-height:0;max-height:none;padding:0;overflow:hidden;background:#000}
-.terminal-wrap .terminal{position:absolute;inset:0}
+.terminal-wrap>.terminal{position:absolute;inset:0}
+.terminal-instance{position:fixed;left:-10000px;top:0;width:960px;height:540px;overflow:hidden;visibility:hidden;pointer-events:none}
+.terminal-instance>.terminal{position:absolute;inset:0}
 /* Author display:flex would otherwise win over the hidden attribute. */
 .output-section[hidden]{display:none}
 .terminal-wrap .xterm{padding:10px 12px;height:100%}
 .terminal-wrap .xterm-viewport{background:transparent!important}
+
+/* A default shell change stays visible in the terminal menu until it is acknowledged.
+   Deliberately matches the menu's own surface, typography and compact button scale. */
+.terminal-switch-warning{margin:1px 0 5px;padding:8px 9px;border:1px solid #2b2b2b;border-radius:6px;background:#191919}
+.terminal-switch-warning p{margin:0 0 8px;color:#9a9a9a;font-size:11px;line-height:1.5}
+.terminal-switch-warning div{display:flex;justify-content:flex-end}
+.terminal-switch-warning .button{height:24px;min-height:24px;padding:0 8px;font-size:11px}

@@ -130,11 +130,13 @@ pub fn probe_pg0(root: &Path) -> Pg0Info {
 /// install it, an app's own pg0.exe is copied into Autark's bin instead.
 pub fn install_pg0(
     app: &AppHandle,
+    shared: &apps::Shared,
     id: &str,
     settings: &Settings,
     root: &Path,
     force: bool,
 ) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     let resolved = resolve(settings, root);
     if resolved.is_some() {
         for sub in ["mise-data", "mise-config", "mise-cache", "mise-state", "tmp"] {
@@ -150,7 +152,7 @@ pub fn install_pg0(
             command.arg("--force");
         }
         command.arg("pg0");
-        if let Err(error) = apps::run_tool_streaming(app, id, "installing pg0".to_string(), command) {
+        if let Err(error) = apps::run_tool_streaming(app, shared, id, "installing pg0".to_string(), command) {
             if error.to_string().starts_with("cancelled") {
                 return Err(error);
             }
@@ -179,18 +181,13 @@ pub fn install_pg0(
 
 /// Removes pg0 from Autark's mise and drops the shim. The tool entry stays in
 /// the generated config, so a later install puts it back.
-pub fn uninstall_pg0(app: &AppHandle, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+pub fn uninstall_pg0(app: &AppHandle, shared: &apps::Shared, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     if resolve(settings, root).is_some() {
         let mut command = git_command(settings, root);
         command.args(["uninstall", "pg0"]);
-        let output = command.output().context("cannot run mise uninstall pg0")?;
-        if !output.status.success() {
-            let tail = |bytes: &[u8]| {
-                String::from_utf8_lossy(bytes).lines().rev().take(4).collect::<Vec<_>>()
-                    .into_iter().rev().collect::<Vec<_>>().join("\n")
-            };
-            bail!("mise uninstall pg0 failed ({}): {}", output.status, tail(if output.stderr.is_empty() { &output.stdout } else { &output.stderr }));
-        }
+        apps::run_tool_streaming(app, shared, id, "removing pg0".to_string(), command)
+            .context("mise uninstall pg0 failed")?;
     }
     let mut errors = Vec::new();
     for path in [pg0_exe(root), pg0_shim(root)] {
@@ -403,19 +400,21 @@ pub fn probe(settings: &Settings) -> MiseInfo {
     }
 }
 
-pub fn install_local(app: &AppHandle, id: &str, root: &Path) -> Result<()> {
+pub fn install_local(app: &AppHandle, shared: &apps::Shared, id: &str, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     let target = bin_dir(root).join("mise.exe");
     fs::create_dir_all(bin_dir(root))?;
     let target_arg = target.to_string_lossy().replace('\'', "''");
     let script = format!("$ErrorActionPreference='Stop'; $headers=@{{'User-Agent'='autark'}}; $release=Invoke-RestMethod -Uri 'https://api.github.com/repos/jdx/mise/releases/latest' -Headers $headers; $asset=$release.assets | Where-Object {{ $_.name -like '*windows-x64.exe' }} | Select-Object -First 1; if (-not $asset) {{ throw 'no windows-x64 asset in the latest mise release' }}; $total=[long]$asset.size; $request=[System.Net.HttpWebRequest]::Create($asset.browser_download_url); $request.UserAgent='autark'; $response=$request.GetResponse(); $input=$response.GetResponseStream(); $output=[System.IO.File]::Create('{target_arg}'); $buffer=New-Object byte[] 1048576; $done=[long]0; $last=-1; while (($read=$input.Read($buffer,0,$buffer.Length)) -gt 0) {{ $output.Write($buffer,0,$read); $done+=$read; if ($total -gt 0) {{ $pct=[math]::Floor($done*100/$total); if ($pct -ne $last) {{ $last=$pct; Write-Output ('mise download ' + $pct + '%') }} }} }}; $output.Close(); $input.Close(); $response.Close(); Write-Output 'mise download 100%'");
     let mut command = new_command("powershell");
     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
-    apps::run_tool_streaming(app, id, "downloading mise".to_string(), command)?;
+    apps::run_tool_streaming(app, shared, id, "downloading mise".to_string(), command)?;
     if run_version(&target, root).is_none() { bail!("internal: the downloaded mise binary does not run"); }
     Ok(())
 }
 
-pub fn self_update(app: &AppHandle, id: &str, root: &Path) -> Result<()> {
+pub fn self_update(app: &AppHandle, shared: &apps::Shared, id: &str, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     let path = local_mise(root);
     if !path.is_file() {
         bail!("invalid_argument: Autark's own mise is not installed");
@@ -423,7 +422,7 @@ pub fn self_update(app: &AppHandle, id: &str, root: &Path) -> Result<()> {
     let mut command = new_command(path);
     command.arg("self-update");
     environment(&mut command, root);
-    apps::run_tool_streaming(app, id, "updating mise".to_string(), command)
+    apps::run_tool_streaming(app, shared, id, "updating mise".to_string(), command)
 }
 
 pub fn bin_exe(root: &Path) -> PathBuf {
@@ -467,21 +466,22 @@ pub fn probe_bin(settings: &Settings, root: &Path) -> BinInfo {
 
 /// Installs the latest bin release into Autark's bin and lets bin register
 /// itself, so `bin update` keeps bin and every installed tool current.
-pub fn install_bin(app: &AppHandle, id: &str, root: &Path) -> Result<()> {
+pub fn install_bin(app: &AppHandle, shared: &apps::Shared, id: &str, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     fs::create_dir_all(bin_dir(root))?;
     let target = bin_exe(root);
     let temp = target.with_extension("new");
     let script = BIN_DOWNLOAD.replace("@TEMP@", &ps_quote(&temp)).replace("@TARGET@", &ps_quote(&target));
     let mut command = new_command("powershell");
     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
-    apps::run_tool_streaming(app, id, "downloading bin".to_string(), command)?;
+    apps::run_tool_streaming(app, shared, id, "downloading bin".to_string(), command)?;
     if !target.is_file() {
         bail!("internal: the downloaded bin binary is missing");
     }
     let mut command = new_command(&target);
     command.args(["install", "github.com/marcosnils/bin", "--force"]);
     environment(&mut command, root);
-    let result = apps::run_tool_streaming(app, id, "registering bin".to_string(), command);
+    let result = apps::run_tool_streaming(app, shared, id, "registering bin".to_string(), command);
     // Replacing the running bin leaves its previous file behind on Windows.
     let _ = fs::remove_file(bin_dir(root).join(".bin.exe.old"));
     result
@@ -489,7 +489,8 @@ pub fn install_bin(app: &AppHandle, id: &str, root: &Path) -> Result<()> {
 
 /// Runs bin's own updater. Without a name every tool is updated, which also
 /// covers bin itself once it is registered.
-pub fn update_bin(app: &AppHandle, id: &str, settings: &Settings, root: &Path, name: Option<&str>) -> Result<()> {
+pub fn update_bin(app: &AppHandle, shared: &apps::Shared, id: &str, settings: &Settings, root: &Path, name: Option<&str>) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     let path = resolve_bin(settings, root).context("invalid_argument: bin is not installed")?;
     let mut command = new_command(&path);
     command.arg("update");
@@ -498,7 +499,7 @@ pub fn update_bin(app: &AppHandle, id: &str, settings: &Settings, root: &Path, n
     }
     environment(&mut command, root);
     let label = name.map(|name| format!("updating {name} with bin")).unwrap_or_else(|| "updating tools with bin".to_string());
-    apps::run_tool_streaming(app, id, label, command)
+    apps::run_tool_streaming(app, shared, id, label, command)
 }
 
 fn ps_quote(path: &Path) -> String {
@@ -757,7 +758,8 @@ fn git_command(settings: &Settings, root: &Path) -> Command {
     command
 }
 
-pub fn install_git(app: &AppHandle, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+pub fn install_git(app: &AppHandle, shared: &apps::Shared, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     if resolve(settings, root).is_none() {
         bail!("invalid_argument: mise is required before git can be installed");
     }
@@ -768,20 +770,21 @@ pub fn install_git(app: &AppHandle, id: &str, settings: &Settings, root: &Path) 
     fs::write(git_postinstall(root), GIT_POSTINSTALL_PS).context("cannot write git postinstall")?;
     let mut command = git_command(settings, root);
     command.args(["install", "git"]);
-    apps::run_tool_streaming(app, id, "installing git".to_string(), command)?;
+    apps::run_tool_streaming(app, shared, id, "installing git".to_string(), command)?;
     if own_git(root).is_none() {
         bail!("internal: git did not land in Autark's mise installs");
     }
     Ok(())
 }
 
-pub fn update_git(app: &AppHandle, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+pub fn update_git(app: &AppHandle, shared: &apps::Shared, id: &str, settings: &Settings, root: &Path) -> Result<()> {
+    apps::require_terminal_gate(app, shared, id, false)?;
     if own_git(root).is_none() {
         bail!("invalid_argument: Autark's git is not installed");
     }
     let mut command = git_command(settings, root);
     command.args(["upgrade", "git"]);
-    apps::run_tool_streaming(app, id, "updating git".to_string(), command)
+    apps::run_tool_streaming(app, shared, id, "updating git".to_string(), command)
 }
 
 pub fn set_path_registration(root: &Path, enabled: bool) -> Result<bool> {
