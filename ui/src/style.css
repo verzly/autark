@@ -288,14 +288,6 @@ body.is-loading{overflow:hidden}
 .suggestion-actions{display:flex;flex:none;align-items:center;gap:8px}
 .suggestion-actions .button{height:24px;padding:0 9px;font-size:11px}
 .suggestion-empty{margin:8px 9px;color:#8a8a8a;font-size:11px}
-/* A running app still holds its window: a prompt line under the last log. */
-.log-prompt{margin-top:12px;font:12px var(--mono);color:#d7d7d7;user-select:none;white-space:pre-wrap;overflow-wrap:anywhere}
-.log-prompt .prompt-mark{color:#d0aa61}
-.log-prompt .prompt-cursor{display:inline-block;width:1ch;color:#d0aa61;animation:prompt-blink 1s step-end infinite}
-@keyframes prompt-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
-@media(prefers-reduced-motion:reduce){.log-prompt .prompt-cursor{animation:none}}
-.output:focus{outline:none}
-
 /* Secondary app actions collect under one menu button in the app header. */
 .action-menu{position:relative}
 .action-menu>summary{display:grid;place-items:center;width:32px;height:32px;list-style:none;cursor:pointer}
@@ -305,3 +297,22 @@ body.is-loading{overflow:hidden}
 .action-menu-item{padding:7px 10px;border:0;border-radius:6px;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
 .action-menu-item:hover:not(:disabled){background:#242424}
 .action-menu-item:disabled{color:var(--faint);cursor:default}
+
+/* The output pane hosts the persistent shell without changing its viewport bounds. */
+.terminal-wrap{position:relative;flex:1 1 auto;height:auto;min-height:0;max-height:none;padding:0;overflow:hidden;background:#000}
+.terminal-wrap>.terminal{position:absolute;inset:0}
+.terminal-instance{position:fixed;left:-10000px;top:0;width:960px;height:540px;overflow:hidden;visibility:hidden;pointer-events:none}
+.terminal-instance>.terminal{position:absolute;inset:0}
+/* Author display:flex would otherwise win over the hidden attribute. */
+.output-section[hidden]{display:none}
+.terminal-wrap .xterm{padding:10px 12px;height:100%}
+.terminal-wrap .xterm-viewport{background:transparent!important}
+
+/* A default shell change stays visible in the terminal menu until it is acknowledged.
+   Deliberately matches the menu's own surface, typography and compact button scale. */
+.terminal-switch-warning{margin:1px 0 5px;padding:8px 9px;border:1px solid #2b2b2b;border-radius:6px;background:#191919}
+.terminal-switch-warning p{margin:0 0 8px;color:#9a9a9a;font-size:11px;line-height:1.5}
+.terminal-switch-warning div{display:flex;justify-content:flex-end}
+.terminal-switch-warning .button{height:24px;min-height:24px;padding:0 8px;font-size:11px}
+
+.prompt-editor{overflow:auto}.prompt-editor .prompt-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.prompt-editor .field{margin:0}.prompt-editor .color-field{display:flex;align-items:center;gap:8px}.prompt-editor .color-field input[type=color]{width:38px;height:28px;padding:0;border:1px solid var(--line);border-radius:6px;background:#0a0a0a}.prompt-editor .color-field code{font-family:var(--mono);font-size:12px;color:var(--muted)}.prompt-preview-block{margin-top:12px}.prompt-preview{margin:8px 0 14px;padding:12px;border:1px solid var(--line);border-radius:8px;background:#000;font-family:var(--mono);font-size:13px;line-height:1.5;white-space:pre}.prompt-editor-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}

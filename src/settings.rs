@@ -9,6 +9,45 @@ use std::{
 pub const DEFAULT_FOLDER_NAME: &str = "Autark";
 pub const MARKETPLACE_URL: &str = "https://github.com/verzly/autark-marketplace.git";
 
+/// Values for the terminal prompt themes. To add a built-in theme later, provide a name,
+/// whether a blank row precedes the prompt (`blank_line`), whether the symbol starts a
+/// new line (`symbol_new_line`), the literal prompt symbol, and `#rrggbb` colours for
+/// the user@host, the working directory and the symbol.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptTheme {
+    pub blank_line: bool,
+    pub symbol_new_line: bool,
+    pub symbol: String,
+    pub user_color: String,
+    pub path_color: String,
+    pub symbol_color: String,
+}
+
+impl PromptTheme {
+    /// The first build shipped #0000ee as the path colour. Loading softens that exact
+    /// old default so an existing Custom theme picks up the new blue as well.
+    fn migrated(mut self) -> Self {
+        if self.path_color.eq_ignore_ascii_case("#0000ee") {
+            self.path_color = "#7aa2f7".to_string();
+        }
+        self
+    }
+}
+
+impl Default for PromptTheme {
+    fn default() -> Self {
+        Self {
+            blank_line: true,
+            symbol_new_line: true,
+            symbol: "$".to_string(),
+            user_color: "#00cd00".to_string(),
+            path_color: "#7aa2f7".to_string(),
+            symbol_color: "#ffffff".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -40,6 +79,13 @@ pub struct Settings {
     /// Which shell the terminal button opens: system, powershell, cmd, sh or bash.
     #[serde(default = "default_terminal")]
     pub terminal: String,
+    /// Prompt style: "shell" keeps the shell's own prompt, "autark" uses the built-in
+    /// theme and "custom" uses `terminal_prompt`.
+    #[serde(default = "default_terminal_theme")]
+    pub terminal_theme: String,
+    /// The values edited by the terminal menu's Custom prompt option.
+    #[serde(default)]
+    pub terminal_prompt: PromptTheme,
     /// Shows the app preview (branch or pull request) controls. Remembered once enabled.
     pub developer_mode: bool,
     /// Runs install, update and other commands in a separate terminal that stays open.
@@ -56,6 +102,10 @@ fn default_animations() -> bool {
 
 fn default_terminal() -> String {
     "system".to_string()
+}
+
+fn default_terminal_theme() -> String {
+    "shell".to_string()
 }
 
 impl Default for Settings {
@@ -79,6 +129,8 @@ impl Default for Settings {
             wizard_complete: false,
             animations: true,
             terminal: default_terminal(),
+            terminal_theme: default_terminal_theme(),
+            terminal_prompt: PromptTheme::default(),
             developer_mode: false,
             force_terminal_operations: false,
             collapse_actions: true,
@@ -92,7 +144,11 @@ impl Settings {
         let path = settings_path();
         fs::read_to_string(&path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .map(|mut settings| {
+                settings.terminal_prompt = settings.terminal_prompt.migrated();
+                settings
+            })
             .unwrap_or_default()
     }
 
@@ -240,6 +296,15 @@ mod tests {
         let (root, name) = Settings::adopt_picked_folder(r"D:\program", "Autark");
         assert_eq!(root, r"D:\program\Autark");
         assert_eq!(name, "Autark");
+    }
+
+    #[test]
+    fn the_old_default_blue_is_softened() {
+        let mut settings = super::Settings::default();
+        settings.terminal_prompt.path_color = "#0000ee".to_string();
+        assert_eq!(settings.terminal_prompt.clone().migrated().path_color, "#7aa2f7");
+        settings.terminal_prompt.path_color = "#123456".to_string();
+        assert_eq!(settings.terminal_prompt.clone().migrated().path_color, "#123456");
     }
 
     #[test]
