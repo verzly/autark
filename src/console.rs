@@ -217,7 +217,9 @@ fn write_log_lines(dir: &Path) -> Result<()> {
         }
         let _ = fs::remove_file(path);
         if !text.is_empty() {
-            println!("{text}");
+            // The file already ends with CRLF; print it verbatim so the console
+            // does not gain a blank row between queued lines.
+            print!("{text}");
             let _ = std::io::stdout().flush();
         }
     }
@@ -252,6 +254,9 @@ fn run_requested_job(session_id: &str, token: &str) -> Result<Option<RunningJob>
     // would swallow the user's keystrokes for the whole session.
     command.stdin(if spec.kind == "operation" { Stdio::inherit() } else { Stdio::null() })
         .stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    // Print the queued command echo (and any log lines) before the child starts,
+    // so the console order matches the order the user sees in the UI.
+    write_log_lines(&dir)?;
     match command.spawn() {
         Ok(child) => {
             publish_job(session_id, token, "Started", Some(child.id()), None, None)?;
@@ -278,10 +283,17 @@ pub fn request_release(session_id: &str, epoch: &str) -> Result<()> {
 pub fn write_log(session_id: &str, text: &str) -> Result<()> {
     let dir = session_dir(session_id)?;
     let token = random_token()?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{token}.log")))?;
+    // Write to a temporary file and rename it into place: the helper drains logs
+    // every tick, and must never see a half-written line or remove a file that is
+    // still being written.
+    let partial = dir.join(format!("{token}.part"));
+    let complete = dir.join(format!("{token}.log"));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&partial)?;
     file.write_all(text.as_bytes())?;
     file.write_all(b"\r\n")?;
     file.sync_all()?;
+    drop(file);
+    fs::rename(partial, complete)?;
     Ok(())
 }
 
@@ -302,13 +314,16 @@ pub fn run_helper(session_id: &str, gate_mode: bool) -> Result<()> {
         if !dir.exists() {
             return Ok(());
         }
+        // Drain buffered command echoes and log lines every tick, including while
+        // a job is running. Waiting for the next idle helper made the whole
+        // operation print in one burst after it had already finished.
+        write_log_lines(&dir)?;
         if active.is_empty() {
             // A takeover whose job never arrives must not hold the console hostage.
             if idle_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(10) {
                 publish_gate(session_id, &GateStatus { epoch: epoch.clone(), pid, state: "released".into() })?;
                 return Ok(());
             }
-            write_log_lines(&dir)?;
             if dir.join(format!("{epoch}.release")).exists() {
                 let _ = fs::remove_file(dir.join(format!("{epoch}.release")));
                 publish_gate(session_id, &GateStatus { epoch, pid, state: "released".into() })?;
@@ -328,6 +343,9 @@ pub fn run_helper(session_id: &str, gate_mode: bool) -> Result<()> {
                 let pid = active[index].child.id();
                 let job = active.remove(index);
                 publish_job(session_id, &job.token, if job.cancelled { "Cancelled" } else { "Exited" }, Some(pid), status.code(), None)?;
+                // Flush the last Autark lines before the prompt comes back; otherwise
+                // they wait for the next helper and appear as a late burst.
+                write_log_lines(&dir)?;
                 if active.is_empty() {
                     // The takeover owns the console only while it runs a job. Releasing here,
                     // before the next tick, keeps the prompt and the next takeover deterministic.
@@ -354,7 +372,6 @@ pub fn run_helper(session_id: &str, gate_mode: bool) -> Result<()> {
                     if let Some(job) = run_requested_job(session_id, &token)? { active.push(job); }
                 }
             } else {
-                write_log_lines(&dir)?;
                 if let Some(job) = run_requested_job(session_id, &token)? { active.push(job); }
             }
         }
