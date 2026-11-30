@@ -1259,6 +1259,11 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
 }
 
 pub fn install(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Result<()> {
+    // An update can run while the app still holds its Python environment. Stop the
+    // app and its leftover process tree before setup replaces files under it.
+    if kind == SetupKind::Update {
+        stop_inner(app, shared, id)?;
+    }
     let result = setup(app, shared, id, kind);
     if let Err(error) = &result {
         let info = ErrorInfo::from_error(error);
