@@ -1,7 +1,9 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, Phase, SettingSuggestion, State } from "./bridge";
+import type { AppSetting, AppState, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
 import { api, mockMode } from "./bridge";
+
+type PromptTheme = Settings["terminal_prompt"];
 
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
 const upstreamInFlight = new Set<string>();
@@ -88,12 +90,88 @@ export default function App() {
   const [panel, setPanel] = createSignal<InlineAction>(null);
   const [requestError, setRequestError] = createSignal("")
   const [terminalNotice, setTerminalNotice] = createSignal("")
+  // The shell setting before the current default change: the open consoles still run it
+  // until the user presses OK in the terminal menu.
+  const [terminalSwitchFrom, setTerminalSwitchFrom] = createSignal<string | null>(null);
+  // The prompt style before the current theme change, for the same open-tab offer.
+  const [terminalThemeSwitchFrom, setTerminalThemeSwitchFrom] = createSignal<string | null>(null);
+  // The Custom prompt editor draft; Save applies it and selects the custom theme.
+  const [promptEditor, setPromptEditor] = createSignal<PromptTheme | null>(null);
+  // Where the terminal menu was when Custom opened, so closing the editor returns there.
+  const [promptEditorAnchor, setPromptEditorAnchor] = createSignal<{ x: number; y: number } | null>(null);
   // The shell picker hangs off the terminal button, opened with a right click.
   const [terminalMenu, setTerminalMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [forceTerminalConfirm, setForceTerminalConfirm] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [buffers, setBuffers] = createSignal<Record<string, string[]>>(mockMode() ? { "unsloth-studio": previewLogs } : {});
-  const [follow, setFollow] = createSignal(true);
+  const [terminalIds, setTerminalIds] = createSignal<string[]>([]);
+  const [terminalSlots, setTerminalSlots] = createSignal<Record<string, HTMLElement>>({});
+  const [terminalHandles, setTerminalHandles] = createSignal<Record<string, import("@xterm/xterm").Terminal>>({});
+  const terminalWriters = new Map<string, { appId: string; write: (data: string) => void }>();
+  // The header is static per app, so a shell restart can paint it before the new prompt.
+  const terminalHeaders = new Map<string, string[]>();
+  const terminalSessions = new Map<string, string>();
+  const terminalExitHandlers = new Map<string, () => void>();
+  const failedTerminals = new Set<string>();
+  let resolveTerminalListeners!: () => void;
+  let rejectTerminalListeners!: (error: unknown) => void;
+  let terminalListenersState: "pending" | "ready" | "failed" = "pending";
+  const terminalListenersReady = new Promise<void>((resolve, reject) => {
+    resolveTerminalListeners = resolve;
+    rejectTerminalListeners = reject;
+  });
+  void terminalListenersReady.catch(() => {});
+  const ensureTerminal = (id: string, retry = false) => {
+    if (!id) return;
+    if (failedTerminals.has(id)) {
+      if (!retry) return;
+      failedTerminals.delete(id);
+      setRequestError("");
+    }
+    setTerminalIds(ids => ids.includes(id) ? ids : [...ids, id]);
+  };
+  const failTerminal = (id: string) => {
+    failedTerminals.add(id);
+    setTerminalIds(ids => ids.filter(existing => existing !== id));
+  };
+  const registerTerminalSlot = (id: string, slot: HTMLElement | undefined) => {
+    if (slot) {
+      ensureTerminal(id);
+      setTerminalSlots(slots => ({ ...slots, [id]: slot }));
+    } else {
+      setTerminalSlots(slots => {
+        if (!slots[id]) return slots;
+        const next = { ...slots };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+  const registerTerminalSession = (appId: string, sessionId: string, write: (data: string) => void, onExit: () => void) => {
+    const writer = { appId, write };
+    terminalWriters.set(sessionId, writer);
+    terminalSessions.set(appId, sessionId);
+    terminalExitHandlers.set(sessionId, onExit);
+    return () => {
+      if (terminalWriters.get(sessionId) === writer) terminalWriters.delete(sessionId);
+      if (terminalSessions.get(appId) === sessionId) terminalSessions.delete(appId);
+      if (terminalExitHandlers.get(sessionId) === onExit) terminalExitHandlers.delete(sessionId);
+    };
+  };
+  const setTerminalHandle = (id: string, terminal: import("@xterm/xterm").Terminal | undefined) => {
+    setTerminalHandles(handles => {
+      if (terminal) return { ...handles, [id]: terminal };
+      if (!handles[id]) return handles;
+      const next = { ...handles };
+      delete next[id];
+      return next;
+    });
+  };
+  const terminalIsActive = (id: string) => {
+    const app = currentApp();
+    return active() === id && !settingsOpen() && !chooser() && !miseScreen() && !appSettingsOpen() && !builtinSettings()
+      && (app?.id !== id || app.faq.length === 0 || appTab() === "output");
+  };
   const [drafts, setDrafts] = createSignal<Record<string, Record<string, unknown>>>({});
   const [root, setRoot] = createSignal("");
   const [allConfirm, setAllConfirm] = createSignal(false);
@@ -119,8 +197,12 @@ export default function App() {
     if (!entries.some(entry => entry.name.toLowerCase() === "pg0.exe")) entries.push({ name: "pg0.exe", path: state().pg0.path ?? "", version: state().pg0.version, size: 0 });
     // bin is installed by Autark and then updates itself and every tool it manages.
     if (!entries.some(entry => entry.name.toLowerCase() === "bin.exe")) entries.push({ name: "bin.exe", path: "", version: null, size: 0 });
+    // A marketplace app that installs through bin already has its own card, so its
+    // binary is not a built-in tool.
+    const appBinaries = new Set(state().apps.filter(a => a.installed && !a.local).map(a => a.id.toLowerCase()));
     // The detail page reads state().pg0.version, so a bin copy must not report a different one.
     return entries.map(entry => entry.name.toLowerCase() === "pg0.exe" ? { ...entry, version: state().pg0.version } : entry)
+      .filter(entry => !appBinaries.has(entry.name.toLowerCase().replace(/\.exe$/, "")))
       .filter(entry => `${entry.name} ${entry.version ?? ""}`.toLowerCase().includes(search().toLowerCase()));
   });
   const isResolvedMise = (name: string) => name.toLowerCase() === "mise.exe" && !state().mise.bin.some(entry => entry.name.toLowerCase() === "mise.exe");
@@ -128,7 +210,6 @@ export default function App() {
   const [detailApp, setDetailApp] = createSignal<AppState | null>(null);
   const [clock, setClock] = createSignal(Date.now() / 1000);
   let dialogInput: HTMLInputElement | undefined;
-  let output: HTMLDivElement | undefined;
   const currentApp = createMemo(() => state().apps.find(a => a.id === active()) ?? null);
   const openIds = () => state().settings.open_tabs;
   const [autarkTab, setAutarkTab] = createSignal(true);
@@ -143,36 +224,99 @@ export default function App() {
   const marketplaceApps = createMemo(() => state().apps.filter(a => (marketFilter() === "local" ? a.local : !a.local) && `${a.name} ${a.description} ${a.id}`.toLowerCase().includes(search().toLowerCase())));
   const showChooser = () => { setSettingsOpen(false); setActive(null); setChooser(true); setSearch(""); setSelected(0); };
   const hideChooser = () => { setChooser(false); setAutarkTab(true); setActive(AUTARK_TAB); setSearch(""); setSelected(0); setDetailApp(null); };
+  const visibleConsoleId = createMemo(() => {
+    const id = active();
+    const app = currentApp();
+    const outputVisible = !app || app.faq.length === 0 || appTab() === "output";
+    return id && id !== AUTARK_TAB && outputVisible && !chooser() && !settingsOpen() && !appSettingsOpen() && !builtinSettings() && !miseScreen() ? id : null;
+  });
+  createEffect(() => {
+    const id = visibleConsoleId();
+    if (id) ensureTerminal(id, true);
+  });
 
   onMount(() => {
-    let offState: (() => void) | undefined, offLog: (() => void) | undefined, offFocus: (() => void) | undefined;
-    if (!mockMode()) api.getState().then(s => {
-      setState(s); setActive(s.settings.active_tab ?? AUTARK_TAB);
-      // New recipes should land without pressing Reload; the refresh only moves
-      // the marketplace clone, running apps and their user data are untouched.
-      if (s.settings.wizard_complete && s.marketplace.exists) void api.refreshMarketplace().catch(() => {});
-    }).catch(e => setRequestError(errText(e)));
-    api.onState(s => { setState(s); setRequestError(""); }).then(f => offState = f);
-    api.onFocus(id => { if (!id) return; setSettingsOpen(false); setAppSettingsOpen(null); setChooser(false); setActive(id); }).then(f => offFocus = f);
-    api.onLog(({ app_id, line }) => setBuffers(prev => {
-      const next = [...(prev[app_id] ?? []), line].slice(-LOG_LINES);
-      // Only an environment-shaped failure gets the reinstall hint; a real app error does not.
-      if (/^app exited \(exit code: [1-9]/.test(line) && /(ModuleNotFoundError|No module named|ImportError|FileNotFoundError|WinError 2\b|not recognized as an internal or external command|Access is denied|Permission denied)/i.test(next.join("\n"))) {
-        next.push("Tip: a broken install can cause this. Reinstall in the app settings rebuilds it from scratch.");
+    // The first console should not wait for the terminal bundle; warm it with the window.
+    void Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")]).catch(() => {});
+    let disposed = false;
+    const cleanups: (() => void)[] = [];
+    const addSubscription = async (subscription: Promise<() => void>) => {
+      const cleanup = await subscription;
+      if (disposed) { cleanup(); return false; }
+      cleanups.push(cleanup);
+      return true;
+    };
+    const installListeners = async () => {
+      try {
+        if (!await addSubscription(api.onTerminalOutput(event => {
+          const writer = terminalWriters.get(event.session_id);
+          if (!disposed && writer?.appId === event.app_id) writer.write(event.data);
+        }))) return;
+        if (!await addSubscription(api.onTerminalRequest(event => {
+          if (!disposed) ensureTerminal(event.app_id);
+        }))) return;
+        if (!await addSubscription(api.onTerminalState((event: TerminalStateEvent) => {
+          if (disposed || terminalSessions.get(event.app_id) !== event.session_id) return;
+          if (event.state === "error") setRequestError(event.message || "Terminal operation failed.");
+          if (event.state === "exited") {
+            setRequestError(event.message || "Terminal session ended. Reopen this app to start a new shell.");
+            terminalExitHandlers.get(event.session_id)?.();
+          }
+        }))) return;
+        if (!await addSubscription(api.onState(s => { setState(s); setRequestError(""); }))) return;
+        if (!await addSubscription(api.onFocus(id => {
+          if (!id) return;
+          setSettingsOpen(false); setAppSettingsOpen(null); setChooser(false); setActive(id);
+        }))) return;
+        if (!await addSubscription(api.onLog(({ app_id, line }) => setBuffers(prev => {
+          const next = [...(prev[app_id] ?? []), line].slice(-LOG_LINES);
+          // Only an environment-shaped failure gets the reinstall hint; a real app error does not.
+          if (/^app exited \(exit code: [1-9]/.test(line) && /(ModuleNotFoundError|No module named|ImportError|FileNotFoundError|WinError 2\b|not recognized as an internal or external command|Access is denied|Permission denied)/i.test(next.join("\n"))) {
+            next.push("Tip: a broken install can cause this. Reinstall in the app settings rebuilds it from scratch.");
+          }
+          return { ...prev, [app_id]: next };
+        })))) return;
+        terminalListenersState = "ready";
+        resolveTerminalListeners();
+      } catch (e) {
+        terminalListenersState = "failed";
+        if (!disposed) setRequestError(errText(e));
+        rejectTerminalListeners(e);
+        return;
       }
-      return { ...prev, [app_id]: next };
-    })).then(f => offLog = f);
+      if (mockMode() || disposed) return;
+      try {
+        const s = await api.getState();
+        if (disposed) return;
+        setState(s);
+        setActive(s.settings.active_tab ?? AUTARK_TAB);
+        for (const appId of new Set([...s.operations.map(operation => operation.app_id), ...s.apps.filter(app => app.running || working(app.phase)).map(app => app.id)])) ensureTerminal(appId);
+        // New recipes should land without pressing Reload; the refresh only moves
+        // the marketplace clone, running apps and their user data are untouched.
+        if (s.settings.wizard_complete && s.marketplace.exists) void api.refreshMarketplace().catch(() => {});
+      } catch (e) {
+        if (!disposed) setRequestError(errText(e));
+      }
+    };
+    void installListeners();
     const keys = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t" && !e.altKey && !e.shiftKey && !(e.target instanceof HTMLElement && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName))) { e.preventDefault(); setAutarkTab(true); setActive(AUTARK_TAB); setChooser(false); return; }
       if (chooser()) chooserKeys(e);
     };
     window.addEventListener("keydown", keys);
     if ("__TAURI_INTERNALS__" in window) import("@tauri-apps/api/app").then(({ getVersion }) => getVersion().then(setVersion)).catch(() => {});
-    onCleanup(() => { offState?.(); offLog?.(); window.removeEventListener("keydown", keys); });
+    onCleanup(() => {
+      disposed = true;
+      for (const cleanup of cleanups.reverse()) cleanup();
+      window.removeEventListener("keydown", keys);
+      if (terminalListenersState === "pending") {
+        terminalListenersState = "failed";
+        rejectTerminalListeners(new Error("Terminal event listeners closed."));
+      }
+    });
   });
   const [version, setVersion] = createSignal("dev");
   createEffect(() => { if (chooser()) queueMicrotask(() => dialogInput?.focus()); });
-  createEffect(() => { logs(); if (output && follow()) output.scrollTop = output.scrollHeight; });
   createEffect(() => {
     const app = currentApp();
     if (!app || !working(app.phase)) return;
@@ -260,7 +404,12 @@ export default function App() {
     });
   const run = async (fn: () => Promise<State | void>, updateActive = true) => {
     setBusy(true); setRequestError("");
-    try { const next = await fn(); if (next) { const current = active(); setState(next); if (updateActive && !isBuiltin(current) && current !== AUTARK_TAB) setActive(next.settings.active_tab ?? (current === null ? null : AUTARK_TAB)); } return true; }
+    try {
+      if (!mockMode()) await terminalListenersReady;
+      const next = await fn();
+      if (next) { const current = active(); setState(next); if (updateActive && !isBuiltin(current) && current !== AUTARK_TAB) setActive(next.settings.active_tab ?? (current === null ? null : AUTARK_TAB)); }
+      return true;
+    }
     catch (e) { setRequestError(errText(e)); return false; }
     finally { setBusy(false); }
   };
@@ -407,16 +556,102 @@ export default function App() {
   };
   createEffect(() => {
     if (!terminalMenu()) return;
-    const close = () => { setTerminalMenu(null); setForceTerminalConfirm(false); };
+    // Clicks inside the menu must not close it: the switch warning needs a real confirmation.
+    const close = (event: MouseEvent) => {
+      if ((event.target as HTMLElement | null)?.closest(".terminal-menu")) return;
+      setTerminalMenu(null); setForceTerminalConfirm(false);
+    };
     const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setTerminalMenu(null); };
     const timer = setTimeout(() => window.addEventListener("mousedown", close), 0);
     window.addEventListener("keydown", escape);
     onCleanup(() => { clearTimeout(timer); window.removeEventListener("mousedown", close); window.removeEventListener("keydown", escape); });
   });
+  // Open consoles keep the shell they started with. Only an explicit choice replaces
+  // them, and only while they are idle; a running job is left alone.
+  const applyTerminalSwitchToTabs = async (label: string) => {
+    if (mockMode()) { setTerminalNotice("Preview terminals keep their shell."); return; }
+    const handles = terminalHandles();
+    let updated = 0;
+    let failed = false;
+    for (const [appId, sessionId] of [...terminalSessions.entries()]) {
+      const term = handles[appId];
+      if (!term) continue;
+      try {
+        const previous = terminalHeaders.get(appId);
+        term.reset();
+        if (previous) term.write(previous.join("\r\n") + "\r\n");
+        const header = await api.restartAppTerminal(sessionId, term.cols, term.rows);
+        terminalHeaders.set(appId, header);
+        if (!previous) term.write(header.join("\r\n") + "\r\n");
+        updated += 1;
+      } catch (error) {
+        failed = true;
+        setRequestError(errText(error));
+      }
+    }
+    if (updated > 0) setTerminalNotice(`${updated} terminal switched to ${label}.`);
+    // Keep the warning when a running job refused the switch so it can be retried.
+    if (!failed) { setTerminalSwitchFrom(null); setTerminalThemeSwitchFrom(null); }
+  };
+  const applyTerminalTypeToTabs = () => applyTerminalSwitchToTabs("the new default shell");
+  const applyTerminalThemeToTabs = () => applyTerminalSwitchToTabs("the new prompt style");
+  const setTerminalTheme = (terminal_theme: string) => {
+    const previous = state().settings.terminal_theme;
+    const settings = { ...state().settings, terminal_theme };
+    if (mockMode()) { setState(s => ({ ...s, settings })); return; }
+    void run(async () => {
+      const next = await api.saveSettings(settings);
+      const pending = terminalThemeSwitchFrom();
+      if (terminal_theme === pending) setTerminalThemeSwitchFrom(null);
+      else if (!pending && terminal_theme !== previous && terminalSessions.size > 0) setTerminalThemeSwitchFrom(previous);
+      return next;
+    });
+  };
+  const openPromptEditor = () => {
+    setPromptEditorAnchor(terminalMenu());
+    setTerminalMenu(null);
+    setPromptEditor({ ...state().settings.terminal_prompt });
+  };
+  const closePromptEditor = () => {
+    setPromptEditor(null);
+    const anchor = promptEditorAnchor();
+    setPromptEditorAnchor(null);
+    if (anchor) setTerminalMenu(anchor);
+  };
+  const updatePromptDraft = (patch: Partial<PromptTheme>) =>
+    setPromptEditor(draft => draft ? { ...draft, ...patch } : draft);
+  const savePromptTheme = (draft: PromptTheme) => {
+    const previous = state().settings.terminal_theme;
+    const settings = { ...state().settings, terminal_theme: "custom", terminal_prompt: draft };
+    closePromptEditor();
+    if (mockMode()) {
+      setState(s => ({ ...s, settings }));
+      if (terminalSessions.size > 0) {
+        setTerminalThemeSwitchFrom(previous);
+        setTerminalNotice("Custom prompt saved. Open the terminal menu to update open tabs.");
+      }
+      return;
+    }
+    void run(async () => {
+      const next = await api.saveSettings(settings);
+      if (terminalSessions.size > 0) {
+        setTerminalThemeSwitchFrom(previous);
+        setTerminalNotice("Custom prompt saved. Open the terminal menu to update open tabs.");
+      }
+      return next;
+    });
+  };
   const setTerminal = (terminal: string) => {
+    const previous = state().settings.terminal;
     const settings = { ...state().settings, terminal };
     if (mockMode()) { setState(s => ({ ...s, settings })); return; }
-    void run(() => api.saveSettings(settings));
+    void run(async () => {
+      const next = await api.saveSettings(settings);
+      const pending = terminalSwitchFrom();
+      if (terminal === pending) setTerminalSwitchFrom(null);
+      else if (!pending && terminal !== previous && terminalSessions.size > 0) setTerminalSwitchFrom(previous);
+      return next;
+    });
   };
   const migratePg0 = (app: AppState, toShared: boolean) => void run(async () => {
     const target = toShared ? "Autark's shared folder" : `${app.name}'s own folder`;
@@ -427,7 +662,7 @@ export default function App() {
     const settings = { ...state().settings, force_terminal_operations };
     if (mockMode()) { setState(s => ({ ...s, settings })); return; }
     void run(() => api.saveSettings(settings));
-  };  const setGlobalPref = (key: "tray_enabled" | "start_with_windows" | "close_to_tray" | "experimental_local_apps" | "force_local_mise" | "animations" | "developer_mode", next: boolean) => {
+  };  const setGlobalPref = (key: "tray_enabled" | "start_with_windows" | "close_to_tray" | "experimental_local_apps" | "force_local_mise" | "animations" | "developer_mode" | "collapse_actions", next: boolean) => {
     const settings = { ...state().settings, [key]: next };
     if (key === "experimental_local_apps" && !next) setMarketFilter("marketplace");
     if (mockMode()) setState(s => ({ ...s, settings }));
@@ -516,6 +751,33 @@ export default function App() {
   const revealFile = (path: string) => { if (!mockMode()) void api.revealFile(path).catch(e => setRequestError(errText(e))); };
   const reveal = (target: "root" | "marketplace" | "app" | "settings", id?: string) => { if (!mockMode()) void api.revealPath(target, id).catch(e => setRequestError(errText(e))); };
   const refresh = () => mockMode() ? undefined : void run(() => api.refreshMarketplace());
+  const marketplaceChannel = () => state().settings.marketplace_channel || "stable";
+  const CHANNEL_VALUES = ["", "insider", "dev"];
+  const customChannel = () => {
+    const channel = state().settings.marketplace_channel;
+    return CHANNEL_VALUES.includes(channel) ? "" : channel;
+  };
+  const pickBranch = () => {
+    const branch = window.prompt("Marketplace branch to follow", customChannel() || "dev");
+    if (branch === null) return;
+    const value = branch.trim();
+    if (!value) return;
+    setChannel(value);
+  };
+  const setChannel = (channel: string) => {
+    const target = channel === "stable" ? "" : channel;
+    if (target === (state().settings.marketplace_channel || "")) return;
+    // A preview catalogue can carry unpublished recipes; developer mode skips the warning.
+    if (target && !state().settings.marketplace_channel && !state().settings.developer_mode) {
+      const accepted = window.confirm("The Insider and Dev catalogues carry recipes that are not published yet. They can install or update apps with unfinished changes. Continue?");
+      if (!accepted) return;
+    }
+    if (mockMode()) {
+      setState(s => ({ ...s, settings: { ...s.settings, marketplace_channel: target }, marketplace: { ...s.marketplace, source: target } }));
+      return;
+    }
+    void run(() => api.setMarketplaceChannel(target, true));
+  };
   const doUpdateAll = () => {
     if (mockMode()) return;
     setAllConfirm(false); void run(() => api.updateAll(true));
@@ -747,7 +1009,7 @@ export default function App() {
       <footer class="about"><span>Autark <b>v{version()}{import.meta.env.DEV ? " (dev)" : ""}</b></span><span>AGPL-3.0</span><button onClick={() => openUrl("https://github.com/verzly/autark")}>Source</button><button onClick={() => openUrl("https://github.com/verzly/autark-marketplace")}>Marketplace</button></footer>
     </section>;
   };
-type AppMainAction = { id: string; label: () => string; className: () => string; visible: () => boolean; disabled: () => boolean; onClick: () => void; title?: () => string };
+type AppMainAction = { id: string; label: () => string; className: () => string; visible: () => boolean; disabled: () => boolean; onClick: () => void; title?: () => string; secondary?: boolean };
   type AppMainVersion =
     | { type: "builtin"; version: () => string | null; ownership: () => string }
     | { type: "marketplace"; appVersion: () => string | null; local: () => boolean; recipeVersion: () => string | null; updateAvailable: () => boolean; latestRecipeVersion: () => string | null; newerUpstream: () => boolean; upstreamVersion: () => string | null; preview: () => string | null };
@@ -755,8 +1017,204 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     | { type: "builtin"; path: () => string | null; name: () => string }
     | { type: "marketplace"; root: () => string; id: () => string; appVersion: () => string | null; updateAvailable: () => boolean; latestVersion: () => string | null; upstreamVersion: () => string | null; local: () => boolean; recipeVersion: () => string | null; revealPath: () => void; checkUpdates: () => void };
   type AppMainLinks = { homepage?: () => string | null; license?: () => string | null; preview?: { visible: () => boolean; branch: () => string; disabled: () => boolean; appName: () => string; onRestore: () => void; onRefresh: () => void } };
-  const AppMainPage = (props: {
+// The output pane is a real shell: the backend keeps a ConPTY session, and xterm
+// renders its startup header and PTY stream in one cursor and scrollback.
+const AppTerminal = (props: {
+  id: string;
+  listenersReady: Promise<void>;
+  active: () => boolean;
+  slot: () => HTMLElement | undefined;
+  registerSession: (appId: string, sessionId: string, write: (data: string) => void, onExit: () => void) => () => void;
+  onReady: (id: string, term: import("@xterm/xterm").Terminal | undefined) => void;
+  onHeader: (lines: string[]) => void;
+  onError: (message: string) => void;
+  onFailure: (id: string) => void;
+}) => {
+  const appId = props.id;
+  let stage!: HTMLDivElement;
+  let host!: HTMLDivElement;
+  let live: import("@xterm/xterm").Terminal | undefined;
+  let disposed = false;
+  let observer: ResizeObserver | undefined;
+  let input: { dispose: () => void } | undefined;
+  let unregisterSession: (() => void) | undefined;
+  let sessionId: string | undefined;
+  let opened = false;
+  let opening = false;
+  let lastSize = "";
+  let resizeQueue = Promise.resolve();
+  let sessionDetached = false;
+  let terminalOutputReady = false;
+  let pendingTerminalOutput: string[] = [];
+  let finishPendingWrite: (() => void) | undefined;
+  const writeAndWait = (term: import("@xterm/xterm").Terminal, data: string) => new Promise<void>(resolve => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (finishPendingWrite === finish) finishPendingWrite = undefined;
+      resolve();
+    };
+    finishPendingWrite = finish;
+    if (disposed) finish();
+    else term.write(data, finish);
+  });
+  const moveHost = () => {
+    const active = props.active();
+    const slot = props.slot();
+    if (!host || !stage) return;
+    const target = active ? slot : undefined;
+    const parent = target?.isConnected ? target : stage;
+    if (host.parentElement !== parent) parent.append(host);
+  };
+  const detachSession = (lateOpen = false) => {
+    if (!sessionId || mockMode() || sessionDetached && !lateOpen) return;
+    sessionDetached = true;
+    void api.detachAppTerminal(sessionId).catch(() => {});
+  };
+  const disposeResources = () => {
+    if (disposed) return;
+    disposed = true;
+    observer?.disconnect();
+    observer = undefined;
+    input?.dispose();
+    input = undefined;
+    unregisterSession?.();
+    unregisterSession = undefined;
+    pendingTerminalOutput = [];
+    finishPendingWrite?.();
+    if (live) props.onReady(appId, undefined);
+    live?.dispose();
+    live = undefined;
+    detachSession();
+    if (host?.isConnected) host.remove();
+  };
+  const fail = (message: string) => {
+    if (disposed) return;
+    props.onError(message);
+    disposeResources();
+    props.onFailure(appId);
+  };
+  onCleanup(disposeResources);
+  createEffect(moveHost);
+  // xterm only takes keystrokes while its hidden textarea has focus, so the pane
+  // keeps a handle it can focus again after the shell prints.
+  onMount(() => { void initialize(); });
+  const initialize = async () => {
+    try {
+      const [{ Terminal }, { FitAddon }] = await Promise.all([
+        import("@xterm/xterm"),
+        import("@xterm/addon-fit"),
+      ]);
+      if (disposed) return;
+      const term = new Terminal({
+        fontFamily: '"Cascadia Mono", Consolas, monospace',
+        fontSize: 12.5,
+        lineHeight: 1.35,
+        cursorBlink: true,
+        scrollback: 5000,
+        windowsPty: { backend: "conpty" },
+        theme: {
+          background: "#000000",
+          foreground: "#d7d7d7",
+          cursor: "#d0aa61",
+          selectionBackground: "#2f2a1e",
+        },
+      });
+      live = term;
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(host);
+      // The window owns F5/F11/F12 and the devtools chords; returning false lets the
+      // WebView handle them instead of the shell swallowing and preventing them.
+      term.attachCustomKeyEventHandler(event => {
+        if (event.type !== "keydown") return true;
+        const windowKey = ["F5", "F11", "F12"].includes(event.key)
+          || (event.ctrlKey && event.shiftKey && ["I", "J", "R"].includes(event.key.toUpperCase()));
+        return !windowKey;
+      });
+      props.onReady(appId, term);
+      input = term.onData(data => {
+        if (!disposed && sessionId && !mockMode()) void api.writeAppTerminal(sessionId, data).catch(e => { if (!disposed) props.onError(errText(e)); });
+      });
+      const start = async () => {
+        if (disposed || opening || opened) return;
+        fit.fit();
+        if (host.clientWidth <= 0 || host.clientHeight <= 0 || term.cols <= 0 || term.rows <= 0) return;
+        lastSize = `${term.cols}x${term.rows}`;
+        if (mockMode()) { opened = true; return; }
+        opening = true;
+        try { await props.listenersReady; }
+        catch (e) { fail(errText(e)); opening = false; return; }
+        if (disposed) { opening = false; return; }
+        sessionId = crypto.randomUUID();
+        unregisterSession = props.registerSession(appId, sessionId, data => {
+          if (disposed) return;
+          if (terminalOutputReady) term.write(data);
+          else pendingTerminalOutput.push(data);
+        }, () => fail("Terminal session ended. Reopen this app to start a new shell."));
+        try {
+          const openCols = term.cols, openRows = term.rows;
+          const lines = await api.openAppTerminal(appId, sessionId, openCols, openRows);
+          props.onHeader(lines);
+          if (disposed) { detachSession(true); return; }
+          await writeAndWait(term, `${lines.join("\r\n")}\r\n`);
+          if (disposed) return;
+          while (pendingTerminalOutput.length > 0) {
+            const output = pendingTerminalOutput.splice(0).join("");
+            await writeAndWait(term, output);
+            if (disposed) return;
+          }
+          terminalOutputReady = true;
+          await api.readyAppTerminal(sessionId);
+          if (disposed) return;
+          opened = true;
+          if (props.active()) term.focus();
+          if (term.cols > 0 && term.rows > 0 && (term.cols !== openCols || term.rows !== openRows)) {
+            const cols = term.cols, rows = term.rows;
+            lastSize = `${cols}x${rows}`;
+            resizeQueue = resizeQueue.then(() => disposed ? undefined : api.resizeAppTerminal(sessionId!, cols, rows)).catch(e => { if (!disposed) props.onError(errText(e)); });
+          }
+        } catch (e) {
+          fail(errText(e));
+        } finally { opening = false; }
+      };
+      const resize = () => {
+        if (disposed || opened && host.parentElement === stage || !props.active() && opened) return;
+        if (host.clientWidth <= 0 || host.clientHeight <= 0) return;
+        fit.fit();
+        const size = `${term.cols}x${term.rows}`;
+        if (!size.startsWith("0") && size !== lastSize) {
+          lastSize = size;
+          if (opened && !mockMode() && sessionId) {
+            const [cols, rows] = size.split("x").map(Number);
+            resizeQueue = resizeQueue.then(() => disposed ? undefined : api.resizeAppTerminal(sessionId!, cols, rows)).catch(e => { if (!disposed) props.onError(errText(e)); });
+          } else void start();
+        }
+      };
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      if (disposed) return;
+      observer = new ResizeObserver(resize);
+      observer.observe(host);
+      resize();
+    } catch (e) {
+      fail(errText(e));
+    }
+  };
+  return <div class="terminal-instance" ref={stage}><div class="terminal" ref={host} onClick={() => live?.focus()} /></div>;
+};
+
+  const terminalBufferText = (term: import("@xterm/xterm").Terminal | undefined) => {
+  if (!term) return "";
+  const buffer = term.buffer.active;
+  const lines = Array.from({ length: buffer.length }, (_, index) => buffer.getLine(index)?.translateToString(true) ?? "");
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines.join("\n");
+};
+
+const AppMainPage = (props: {
     id: () => string;
+    terminal?: () => import("@xterm/xterm").Terminal | undefined;
     name: () => string;
     badge: { src: () => string | null; fallback: () => string; hue?: () => number };
     version: AppMainVersion;
@@ -767,10 +1225,24 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     settingsLabel: string;
     onSettings: () => void;
     actions: () => AppMainAction[];
+    collapse?: () => boolean;
     panels?: JSX.Element;
     faq: () => AppState["faq"];
     metadata: AppMainMetadata;
-  }) => (
+    onTerminalSlot: (id: string, slot: HTMLElement | undefined) => void;
+  }) => {
+  const [outputSlot, setOutputSlot] = createSignal<HTMLDivElement>();
+  let registeredId: string | undefined;
+  createEffect(() => {
+    const id = props.id();
+    const slot = outputSlot();
+    if (!slot || !id) return;
+    if (registeredId && registeredId !== id) props.onTerminalSlot(registeredId, undefined);
+    registeredId = id;
+    props.onTerminalSlot(id, slot);
+  });
+  onCleanup(() => { if (registeredId) props.onTerminalSlot(registeredId, undefined); });
+  return (
     <section class="app-view">
       <div class="app-header"><div class="app-title"><span class="badge large" style={props.badge.hue ? { "--hue": props.badge.hue() } : undefined}><Show when={props.badge.src()} fallback={props.badge.fallback()}>{src => <img src={src()} alt="" />}</Show></span><div><h1>{props.name()}</h1><div class="version-line">
         {props.version.type === "builtin" ? <>version {props.version.version() ?? "unknown"} · {props.version.ownership()}</> : <>
@@ -787,20 +1259,18 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </div>
       <Show when={props.status}>{status => <div class="status-line"><span class={`dot ${status().phase()}`} /><Show when={working(status().phase())}><span class="progress"><i /></span></Show><span class="phase-label">{status().step() ? `(${status().step()?.index}/${status().step()?.total}) ${status().step()?.name}` : status().phase().replace("_", " ")}</span><Show when={working(status().phase()) && status().elapsed() != null}><span class="elapsed">run {duration(status().elapsed()!)}</span></Show></div>}</Show>
       <div class="actions"><button class="button icon-only" aria-label={props.backLabel} title={props.backLabel} onClick={props.onBack}><Icon name="back" /></button><button class="button icon-only" aria-label={props.settingsLabel} title="Settings" onClick={props.onSettings}><Icon name="gear" /></button>
-        <For each={props.actions()}>{item => <Show when={item.visible()}><button class={`button ${item.className()}`} disabled={item.disabled()} title={item.title?.()} onClick={item.onClick}>{item.label()}</button></Show>}</For>
+        <For each={props.actions()}>{item => <Show when={item.visible() && !(props.collapse?.() && item.secondary)}><button class={`button ${item.className()}`} disabled={item.disabled()} title={item.title?.()} onClick={item.onClick}>{item.label()}</button></Show>}</For>
+        <Show when={props.collapse?.() && props.actions().some(item => item.secondary && item.visible())}><details class="action-menu"><summary class="button icon-only" aria-label="More actions" title="More actions"><Icon name="menu" /></summary><div class="action-menu-list" role="menu"><For each={props.actions().filter(item => item.secondary && item.visible())}>{item => <button class="action-menu-item" role="menuitem" disabled={item.disabled()} title={item.title?.()} onClick={event => { item.onClick(); event.currentTarget.closest("details")?.removeAttribute("open"); }}>{item.label()}</button>}</For></div></details></Show>
       </div>
       {props.panels}
       <div class="app-tabs" role="tablist">
         <button class={`app-tab ${props.faq().length === 0 || appTab() === "output" ? "active" : ""}`} role="tab" aria-selected={props.faq().length === 0 || appTab() === "output"} onClick={() => setAppTab("output")}>Output</button>
         <Show when={props.faq().length > 0}><button class={`app-tab ${appTab() === "faq" ? "active" : ""}`} role="tab" aria-selected={appTab() === "faq"} onClick={() => setAppTab("faq")}>FAQ</button></Show>
-        <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => void run(() => navigator.clipboard.writeText(logs().join("\n")))}>Copy</button><button class="app-tab app-tab-clear" onClick={() => { setBuffers(b => ({ ...b, [props.id()]: [] })); setFollow(true); }}>Clear</button></Show>
+        <Show when={props.faq().length === 0 || appTab() === "output"}><button class="app-tab app-tab-end" onClick={() => { const term = props.terminal?.(); const text = term?.getSelection() || terminalBufferText(term); if (text) void run(() => navigator.clipboard.writeText(text)); }}>Copy</button><button class="app-tab app-tab-clear" onClick={() => props.terminal?.()?.clear()} >Clear</button></Show>
       </div>
       <Show when={props.faq().length > 0 && appTab() === "faq"}><section class="faq"><For each={props.faq()}>{item => <details class="faq-item"><summary>{item.question}</summary><p>{item.answer}</p></details>}</For></section></Show>
-      <Show when={props.faq().length === 0 || appTab() === "output"}>
-        <section class="output-section"><div class="output-wrap"><div class="output" ref={output} onScroll={() => output && setFollow(output.scrollHeight - output.scrollTop - output.clientHeight < 24)}>
-          <Show when={logs().length} fallback={<span class="quiet">Operation output will appear here.</span>}><Index each={logEntriesFor(logs())}>{entry => <Show when={!entry().spacer} fallback={<div class="log-spacer" aria-hidden="true" />}><div class={`log ${lineTone(entry().line)}`}><LogText line={entry().line} /></div></Show>}</Index></Show>
-        </div><Show when={!follow() && logs().length}><button class="jump" onClick={() => { if (output) output.scrollTop = output.scrollHeight; setFollow(true); }}>Jump to latest</button></Show></div></section>
-      </Show>
+       {/* The persistent shell moves into this slot only while Output is visible. */}
+       <section class="output-section" hidden={props.faq().length > 0 && appTab() === "faq"}><div class="output-wrap"><div class="output terminal-wrap" ref={setOutputSlot} /></div></section>
       <footer class="metadata">{props.metadata.type === "builtin" ? <><span>{props.metadata.path() ?? "not resolved"}</span><code>{props.metadata.name()}</code></> : <>
         <button title={props.metadata.root() + "\\apps\\" + props.metadata.id()} onClick={props.metadata.revealPath}>{`${props.metadata.root()}\\apps\\${props.metadata.id()}`}</button>
         <span>{props.metadata.appVersion() ? <>app <span title={props.metadata.appVersion() ?? undefined}>{shortVersion(props.metadata.appVersion())}</span></> : "app version unknown"}</span>
@@ -810,6 +1280,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </>}</footer>
     </section>
   );
+};
   return <div class={`app ${state().settings.animations ? "" : "no-animation"}`}>
     <header class="chrome" data-tauri-drag-region>
       <Show when={!setupRequired() && !miseScreen()}>
@@ -857,21 +1328,46 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
     <Show when={terminalMenu()}>{menu => {
       const pick = (value: string, label: string) => {
         const missing = () => (value === "sh" && !state().terminal.sh) || (value === "bash" && !state().terminal.bash);
-        return <button role="menuitemradio" aria-checked={state().settings.terminal === value} disabled={missing()} onMouseDown={e => e.stopPropagation()} onClick={() => { setTerminalMenu(null); setTerminal(value); }}>
+        return <button role="menuitemradio" aria-checked={state().settings.terminal === value} disabled={missing()} onMouseDown={e => e.stopPropagation()} onClick={() => { setTerminal(value); if (terminalSessions.size === 0) setTerminalMenu(null); }}>
           <span class="terminal-menu-check">{state().settings.terminal === value ? "\u2713" : ""}</span>
           <span>{label}</span>
           <Show when={missing()}><small>not found</small></Show>
         </button>;
       };
+      const themePick = (value: string, label: string) =>
+        <button role="menuitemradio" aria-checked={state().settings.terminal_theme === value} onMouseDown={e => e.stopPropagation()} onClick={() => setTerminalTheme(value)}>
+          <span class="terminal-menu-check">{state().settings.terminal_theme === value ? "\u2713" : ""}</span>
+          <span>{label}</span>
+        </button>;
 
       return <div class="terminal-menu" role="menu" aria-label="Terminal shell" style={{ left: `${menu().x}px`, top: `${menu().y}px` }} onMouseDown={e => e.stopPropagation()}>
         <span class="terminal-menu-head">Terminal</span>
+        <Show when={terminalSwitchFrom()}>
+          <div class="terminal-switch-warning" role="status">
+            <p>Default terminal type changed. Open tabs keep their previous shell.</p>
+            <div><button class="button primary" onClick={() => void applyTerminalTypeToTabs()}>Update open tabs</button></div>
+          </div>
+        </Show>
         {pick("system", "System default")}
         {pick("powershell", "PowerShell")}
         {pick("cmd", "cmd")}
         {pick("sh", "sh")}
         {pick("bash", "bash")}
         <small class="terminal-menu-note">System default uses bash when git is installed.</small>
+        <div class="terminal-menu-sep" />
+        <span class="terminal-menu-head">Prompt</span>
+        <Show when={terminalThemeSwitchFrom()}>
+          <div class="terminal-switch-warning" role="status">
+            <p>Prompt style changed. Open tabs keep their previous prompt.</p>
+            <div><button class="button primary" onClick={() => void applyTerminalThemeToTabs()}>Update open tabs</button></div>
+          </div>
+        </Show>
+        {themePick("shell", "Shell default")}
+        {themePick("autark", "Autark theme")}
+        <button role="menuitemradio" aria-checked={state().settings.terminal_theme === "custom"} onMouseDown={e => e.stopPropagation()} onClick={() => openPromptEditor()}>
+          <span class="terminal-menu-check">{state().settings.terminal_theme === "custom" ? "\u2713" : ""}</span>
+          <span>Custom…</span>
+        </button>
         <div class="terminal-menu-sep" />
         <button role="menuitemcheckbox" aria-checked={state().settings.force_terminal_operations} onClick={() => state().settings.force_terminal_operations ? setForceTerminal(false) : setForceTerminalConfirm(true)}>
           <span class="terminal-menu-check">{state().settings.force_terminal_operations ? "\u2713" : ""}</span>
@@ -886,6 +1382,40 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
         </Show>
       </div>;
     }}</Show>
+    <Show when={promptEditor()}>{draft => (
+      <div class="backdrop" tabIndex={-1} onKeyDown={e => { if (e.key === "Escape") closePromptEditor(); }} onClick={e => { if (e.target === e.currentTarget) closePromptEditor(); }}>
+        <div class="dialog prompt-editor" role="dialog" aria-modal="true" aria-labelledby="prompt-editor-title">
+          <div class="dialog-title">
+            <div><span class="eyebrow">TERMINAL</span><h2 id="prompt-editor-title">Custom prompt</h2></div>
+            <button class="icon-button" aria-label="Close prompt editor" onClick={() => closePromptEditor()}><Icon name="close" /></button>
+          </div>
+          <div class="prompt-grid">
+            <label class="field"><span>Symbol</span><div class="field-control"><input class="search" maxLength={3} value={draft().symbol} onInput={e => updatePromptDraft({ symbol: e.currentTarget.value })} /></div></label>
+            <label class="field"><span>User colour</span><div class="field-control color-field"><input type="color" value={draft().user_color} onInput={e => updatePromptDraft({ user_color: e.currentTarget.value })} /><code>{draft().user_color}</code></div></label>
+            <label class="field"><span>Path colour</span><div class="field-control color-field"><input type="color" value={draft().path_color} onInput={e => updatePromptDraft({ path_color: e.currentTarget.value })} /><code>{draft().path_color}</code></div></label>
+            <label class="field"><span>Symbol colour</span><div class="field-control color-field"><input type="color" value={draft().symbol_color} onInput={e => updatePromptDraft({ symbol_color: e.currentTarget.value })} /><code>{draft().symbol_color}</code></div></label>
+          </div>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={draft().blank_line} onChange={e => updatePromptDraft({ blank_line: e.currentTarget.checked })} /><span><b>Blank line before the prompt</b></span></label>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={draft().symbol_new_line} onChange={e => updatePromptDraft({ symbol_new_line: e.currentTarget.checked })} /><span><b>Symbol on its own line</b></span></label>
+          <div class="prompt-preview-block">
+            <span class="eyebrow">PREVIEW</span>
+            <div class="prompt-preview">
+              <Show when={draft().blank_line}><div>&nbsp;</div></Show>
+              <div>
+                <span style={{ color: draft().user_color }}>dev@DEV-PC</span>{" "}
+                <span style={{ color: draft().path_color }}>D:\program\Autark</span>
+                <Show when={!draft().symbol_new_line}> <span style={{ color: draft().symbol_color }}>{draft().symbol.trim() || "$"}</span></Show>
+              </div>
+              <Show when={draft().symbol_new_line}><div><span style={{ color: draft().symbol_color }}>{draft().symbol.trim() || "$"}</span></div></Show>
+            </div>
+          </div>
+          <div class="prompt-editor-actions">
+            <button class="button" onClick={() => closePromptEditor()}>Cancel</button>
+            <button class="button primary" onClick={() => savePromptTheme(draft())}>Save</button>
+          </div>
+        </div>
+      </div>
+    )}</Show>
     <main class="card">
       <Show when={setupRequired() || miseScreen()} fallback={<>
       <Show when={settingsOpen()}><section class="settings-view">
@@ -905,6 +1435,9 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
               return <button class={`market-filter ${state().settings.terminal === value ? "active" : ""}`} aria-pressed={state().settings.terminal === value} disabled={missing()} title={missing() ? `${label} was not found on this machine` : `Open ${label}`} onClick={() => setTerminal(value)}>{label}</button>;
             }}</For>
           </div>
+        </section>
+        <section class="preference-section"><h2>App actions</h2><p>A recipe can declare actions next to Start and Open. They are secondary, so they stay together by default.</p>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={state().settings.collapse_actions} onChange={e => setGlobalPref("collapse_actions", e.currentTarget.checked)} /><span><b>Group them in a menu</b><small>On: one menu button in the app header holds them. Off: each action gets its own button.</small></span></label>
         </section>
         <section class="preference-section"><h2>Reset Autark</h2><p>Deletes the marketplace clone, runtime tools and every installed app in the Autark folder, then starts the wizard again.</p>
           <Show when={!resetConfirm()}><button class="button" disabled={state().busy} onClick={() => { setResetText(""); setResetConfirm(true); }}>Reset Autark</button></Show>
@@ -966,7 +1499,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
       </section></Show>
       <Show when={chooser()}><section class="marketplace-view" onKeyDown={chooserKeys}>
          <div class="marketplace-heading"><button class="back-button" onClick={hideChooser}>← back to homepage</button><div><span class="eyebrow">MARKETPLACE</span><h1>Add an app</h1></div><div class="marketplace-tools"><input ref={dialogInput} class="search" aria-label="Search marketplace apps" placeholder="Search apps..." value={search()} onInput={e => { setSearch(e.currentTarget.value); setSelected(0); }} /><Show when={marketFilter() === "marketplace"}><button class="button" disabled={state().busy || state().marketplace.refreshing} onClick={refresh}>{state().marketplace.refreshing ? "Refreshing..." : "Reload marketplace"}</button></Show><Show when={marketFilter() === "local" && state().settings.experimental_local_apps}><button class="button" disabled={busy()} onClick={addLocalApp}>Add local app</button></Show><Show when={state().marketplace.last_refresh && marketFilter() === "marketplace"}><small>Last refreshed {new Date(state().marketplace.last_refresh! * 1000).toLocaleString()}</small></Show></div></div>
-          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show></div>
+          <div class="market-filters" role="group" aria-label="App source"><button class={`market-filter ${marketFilter() === "builtin" ? "active" : ""}`} aria-pressed={marketFilter() === "builtin"} onClick={() => setMarketFilter("builtin")}>Built-in</button><button class={`market-filter ${marketFilter() === "marketplace" ? "active" : ""}`} aria-pressed={marketFilter() === "marketplace"} onClick={() => setMarketFilter("marketplace")}>Marketplace</button><Show when={state().settings.experimental_local_apps}><button class={`market-filter ${marketFilter() === "local" ? "active" : ""}`} aria-pressed={marketFilter() === "local"} onClick={() => setMarketFilter("local")}>Local</button></Show><span class="channel-picker"><For each={[{ value: "stable", label: "Stable" }, { value: "insider", label: "Insider" }, { value: "dev", label: "Dev" }]}>{(entry) => <button class={`market-filter ${marketplaceChannel() === entry.value ? "active" : ""}`} aria-pressed={marketplaceChannel() === entry.value} disabled={state().marketplace.refreshing} title={entry.value === "stable" ? "Default catalogue" : `${entry.label} catalogue, not published`} onClick={() => setChannel(entry.value)}>{entry.label}</button>}</For><Show when={state().settings.developer_mode}><button class={`market-filter ${customChannel() ? "active" : ""}`} aria-pressed={Boolean(customChannel())} disabled={state().marketplace.refreshing} title="Follow any marketplace branch" onClick={pickBranch}>{customChannel() || "Branch..."}</button></Show><Show when={marketplaceChannel() !== "stable"}><span class="preview-pill">preview</span></Show></span></div>
 
           <Show when={marketFilter() === "marketplace"}>
            <Show when={state().marketplace.exists} fallback={<div class="marketplace-load"><p>Marketplace has not been loaded.</p><button class="button primary" disabled={state().marketplace.refreshing} onClick={refresh}>Load marketplace</button></div>}>
@@ -979,7 +1512,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                       <p class="market-description">{a.description}</p><div class="market-versions"><span>Installed <b title={a.version_app ?? undefined}>{shortVersion(a.version_app) ?? "not installed"}</b><Show when={a.preview}>{preview => <> <span class="preview-pill">preview ({preview()})</span></>}</Show></span><span>Latest <b title={a.local ? undefined : resolvedUpstreamVersion(a) ?? undefined}>{a.local ? "local" : shortVersion(resolvedUpstreamVersion(a)) ?? "unknown"}</b></span><Show when={!a.local}><span>Recipe <b title={a.version_latest ?? undefined}>{a.version_latest ?? "unknown"}</b></span></Show></div>
                      <div class="market-requirements"><Show when={a.requirements.disk_gb != null}><span>{a.requirements.disk_gb} GB disk</span></Show><Show when={a.requirements.webview2}><span>WebView2</span></Show></div>
                      <div class="market-links" onClick={e => e.stopPropagation()}><Show when={a.license}><span>{a.license}</span></Show><Show when={a.homepage}><button onClick={() => openUrl(a.homepage!)}>Homepage ↗</button></Show></div>
-                      <Show when={a.installed} fallback={<div class="market-actions" onClick={e => e.stopPropagation()}><button class="button market-view-action" disabled={working(a.phase)} onClick={() => openApp(a.id)}>View</button><button class="button primary market-action" disabled={working(a.phase)} aria-label={`Install ${a.name}`} title="Install" onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></div>}>
+                      <Show when={a.installed} fallback={<div class="market-actions" onClick={e => e.stopPropagation()}><button class="button market-action icon-only" disabled={working(a.phase)} aria-label={`View ${a.name}`} title="View" onClick={() => openApp(a.id)}><Icon name="eye" /></button><button class="button primary market-action icon-only" disabled={working(a.phase)} aria-label={`Install ${a.name}`} title="Install" onClick={() => installMarketplaceApp(a)}><Icon name="plus" /></button></div>}>
                        <div class="market-actions" onClick={e => e.stopPropagation()}><Show when={a.local}><button class="button market-view-action" disabled={busy()} onClick={() => replaceLocalApp(a)}>Edit</button></Show><Show when={!a.local && (a.update_available || upstreamNewer(a) || a.source_reinstall_required)}><button class="icon-button update-button" disabled={working(a.phase)} aria-label={a.source_reinstall_required ? `Reinstall ${a.name} to apply selected source` : `Update ${a.name}`} title={a.source_reinstall_required ? "Reinstall required to apply selected source" : "Update"} onClick={() => installMarketplaceApp(a)}><Icon name="download" /></button></Show><button class={`button market-action icon-only ${opened() ? "opened-action" : "primary"}`} disabled={!opened() && working(a.phase)} aria-label={opened() ? `Show ${a.name}` : `Open ${a.name}`} title={opened() ? "Show window" : "Open"} onClick={() => opened() ? openApp(a.id) : activateMarketplaceApp(a)}><Icon name="eye" /></button></div>
                      </Show>
                    </article>;
@@ -1026,18 +1559,18 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                       <div class="market-links"><span>{isGit ? git.path : isPg0 ? state().pg0.path ?? "not resolved" : entry.path || state().mise.bin_path}</span></div></Show>
                     <div class="market-actions">
                       <Show when={!systemMise}><button class="button market-action icon-only" aria-label={`Show ${title}`} title="Show" onClick={() => openBuiltin(entry.name)}><Icon name="eye" /></button></Show>
-                      <Show when={entry.name.toLowerCase() === "mise.exe" && !systemMise}><button class="button primary market-action" disabled={busy()} onClick={() => { openBuiltin(entry.name); void run(() => api.updateMise()); }}>Update</button></Show>
-                      <Show when={isBin}><Show when={binAvailable} fallback={<button class="button primary market-action" disabled={busy()} title="Download bin into Autark's bin folder" onClick={() => { openBuiltin(entry.name); void run(() => api.installBin()); }}>Install</button>}><button class="button primary market-action" disabled={busy()} title="Run bin update for bin and the tools it manages" onClick={() => { openBuiltin(entry.name); void run(() => api.updateBin()); }}>Update</button></Show></Show>
-                      <Show when={byBin}><button class="button primary market-action" disabled={busy()} title={`Run bin update ${title.toLowerCase()}`} onClick={() => { openBuiltin(entry.name); void run(() => api.updateBin(title)); }}>Update</button></Show>
-                      <Show when={isGit}><Show when={git.installed} fallback={<button class="button primary market-action" disabled={busy() || !state().mise.available} onClick={() => { openBuiltin(entry.name); void run(() => api.installGit()); }}>Install</button>}><button class="button primary market-action" disabled={busy()} onClick={() => { openBuiltin(entry.name); void run(() => api.updateGit()); }}>Update</button></Show></Show>
-                      <Show when={isPg0}><Show when={state().pg0.available} fallback={<button class="button primary market-action" disabled={busy()} title="Install pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(false)); }}>Install</button>}><button class="button primary market-action" disabled={busy()} title="Install the latest pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(true)); }}>Update</button></Show></Show>
+                      <Show when={entry.name.toLowerCase() === "mise.exe" && !systemMise}><button class="icon-button update-button static" disabled={busy()} aria-label={`Update ${title}`} title="Update" onClick={() => { openBuiltin(entry.name); void run(() => api.updateMise()); }}><Icon name="download" /></button></Show>
+                      <Show when={isBin}><Show when={binAvailable} fallback={<button class="button primary market-action" disabled={busy()} title="Download bin into Autark's bin folder" onClick={() => { openBuiltin(entry.name); void run(() => api.installBin()); }}>Install</button>}><button class="icon-button update-button static" disabled={busy()} aria-label={`Update ${title}`} title="Run bin update for bin and the tools it manages" onClick={() => { openBuiltin(entry.name); void run(() => api.updateBin()); }}><Icon name="download" /></button></Show></Show>
+                      <Show when={byBin}><button class="icon-button update-button static" disabled={busy()} aria-label={`Update ${title}`} title={`Run bin update ${title.toLowerCase()}`} onClick={() => { openBuiltin(entry.name); void run(() => api.updateBin(title)); }}><Icon name="download" /></button></Show>
+                      <Show when={isGit}><Show when={git.installed} fallback={<button class="button primary market-action" disabled={busy() || !state().mise.available} onClick={() => { openBuiltin(entry.name); void run(() => api.installGit()); }}>Install</button>}><button class="icon-button update-button static" disabled={busy()} aria-label={`Update ${title}`} title="Update" onClick={() => { openBuiltin(entry.name); void run(() => api.updateGit()); }}><Icon name="download" /></button></Show></Show>
+                      <Show when={isPg0}><Show when={state().pg0.available} fallback={<button class="button primary market-action" disabled={busy()} title="Install pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(false)); }}>Install</button>}><button class="icon-button update-button static" disabled={busy()} aria-label={`Update ${title}`} title="Install the latest pg0 with Autark's mise" onClick={() => { openBuiltin(entry.name); void run(() => api.installPg0(true)); }}><Icon name="download" /></button></Show></Show>
                       <Show when={isPg0 && state().pg0.available}>
-                        <Show when={pg0RemoveConfirm()} fallback={<button class="button market-view-action" disabled={busy()} onClick={() => setPg0RemoveConfirm(true)}>Uninstall</button>}>
+                        <Show when={pg0RemoveConfirm()} fallback={<button class="icon-button danger-button" disabled={busy()} aria-label={`Uninstall ${title}`} title="Uninstall" onClick={() => setPg0RemoveConfirm(true)}><Icon name="trash" /></button>}>
                           <div class="confirm-strip"><span>Remove pg0 from Autark?</span><button class="button" onClick={() => setPg0RemoveConfirm(false)}>Cancel</button><button class="button" disabled={busy()} onClick={() => { setPg0RemoveConfirm(false); void run(() => api.uninstallPg0()); }}>Uninstall</button></div>
                         </Show>
                       </Show>
                       <Show when={!systemMise && !isGit && !isPg0 && !isBin}>
-                        <Show when={binRemoveConfirm() !== entry.name}><button class="button market-view-action" onClick={() => setBinRemoveConfirm(entry.name)}>Remove</button></Show>
+                        <Show when={binRemoveConfirm() !== entry.name}><button class="icon-button danger-button" aria-label={`Remove ${entry.name}`} title="Remove from Autark's bin folder" onClick={() => setBinRemoveConfirm(entry.name)}><Icon name="trash" /></button></Show>
                         <Show when={binRemoveConfirm() === entry.name}><div class="confirm-strip"><span>Remove {entry.name} from Autark's bin folder?</span><button class="button" onClick={() => setBinRemoveConfirm(null)}>Cancel</button><button class="button" disabled={busy()} onClick={() => { setBinRemoveConfirm(null); void run(() => api.removeBinEntry(entry.name)); }}>Remove</button></div></Show>
                       </Show>
                       <Show when={systemMise}><p class="market-unavailable">{external ? <>Autark currently uses the external mise at <button class="inline-link" onClick={() => revealFile(external)}>{external}</button></> : "No mise found on this machine."}</p></Show>
@@ -1089,7 +1622,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                 </div>
               </Show>
               <div class="market-detail-actions">
-                <Show when={app().installed} fallback={<><button class="button market-view-action" disabled={working(app().phase)} onClick={() => { close(); openApp(app().id); }}>View</button><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="download" /> Install</button></>}>
+                <Show when={app().installed} fallback={<><button class="button market-view-action" disabled={working(app().phase)} onClick={() => { close(); openApp(app().id); }}><Icon name="eye" /> View</button><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="plus" /> Install</button></>}>
                   <Show when={app().local}><button class="button market-view-action" disabled={busy()} onClick={() => { close(); replaceLocalApp(app()); }}>Edit</button></Show>
                   <Show when={!app().local && (app().update_available || upstreamNewer(app()) || app().source_reinstall_required)}><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="download" /> Update</button></Show>
                   <button class="button primary" disabled={!opened() && working(app().phase)} onClick={() => { close(); opened() ? openApp(app().id) : activateMarketplaceApp(app()); }}><Icon name="eye" /> {opened() ? "Show" : "Open"}</button>
@@ -1126,7 +1659,7 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
                 { id: "bin-managed-update", label: () => "Update with bin", className: () => "primary", visible: () => !!id && !["mise.exe", "git.exe", "pg0.exe", "bin.exe"].includes(id) && state().mise.bin.some(entry => entry.name.toLowerCase() === "bin.exe"), disabled: busy, onClick: () => void run(() => api.updateBin((active() ?? "").replace(/\.exe$/i, ""))) },
               ];
             }}
-            faq={() => []} metadata={{ type: "builtin", path: () => active()?.toLowerCase() === "git.exe" ? state().git.path ?? "not resolved" : active()?.toLowerCase() === "pg0.exe" ? state().pg0.path ?? "not resolved" : binEntry(active() ?? "")?.path || state().mise.path || state().mise.bin_path, name: () => builtinName(active()) }} />
+            faq={() => []} terminal={() => terminalHandles()[active() ?? ""]} onTerminalSlot={registerTerminalSlot} metadata={{ type: "builtin", path: () => active()?.toLowerCase() === "git.exe" ? state().git.path ?? "not resolved" : active()?.toLowerCase() === "pg0.exe" ? state().pg0.path ?? "not resolved" : binEntry(active() ?? "")?.path || state().mise.path || state().mise.bin_path, name: () => builtinName(active()) }} />
         </Show>
       </Show>
       <Show when={!chooser() && !settingsOpen() && active() === AUTARK_TAB}><section class="empty-state"><div class="empty-mark">autark</div>
@@ -1152,18 +1685,19 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
           { id: "start", label: () => "Start", className: () => "", visible: () => a().can_start, disabled: () => !canStart(), onClick: () => action("start", a()) },
           { id: "stop", label: () => "Stop", className: () => "", visible: () => a().can_start, disabled: () => !canStop(), onClick: () => action("stop", a()) },
           { id: "open", label: () => "Open", className: () => "", visible: () => true, disabled: () => busyApp() || !a().url, onClick: () => action("open", a()) },
-          ...a().actions.map(item => ({ id: item.id, label: () => item.label, className: () => "", visible: () => true, disabled: () => busyApp() || !a().installed, onClick: () => item.confirm ? setPanel(`action:${item.id}`) : void run(() => api.runAction(a().id, item.id)) })),
+          ...a().actions.map(item => ({ id: item.id, label: () => item.label, className: () => "", visible: () => true, disabled: () => busyApp() || !a().installed, secondary: true, onClick: () => item.confirm ? setPanel(`action:${item.id}`) : void run(() => api.runAction(a().id, item.id)) })),
           { id: "cancel", label: () => "Cancel operation", className: () => "", visible: () => working(p()), disabled: () => false, onClick: () => action("cancel", a()) },
         ];
-        return <Show when={appSettingsOpen() === a().id} fallback={<AppMainPage id={() => a().id} name={() => a().name}
+        return <Show when={appSettingsOpen() === a().id} fallback={<AppMainPage id={() => a().id} terminal={() => terminalHandles()[a().id]} onTerminalSlot={registerTerminalSlot} name={() => a().name}
           badge={{ src: () => a().icon_data, fallback: () => a().id[0]?.toUpperCase() ?? "", hue: () => hue(a().id) }}
           version={{ type: "marketplace", appVersion: () => a().version_app, local: () => a().local, recipeVersion: () => a().version_installed, updateAvailable: () => a().update_available, latestRecipeVersion: () => a().version_latest, newerUpstream: () => upstreamNewer(a()), upstreamVersion: () => resolvedUpstreamVersion(a()), preview: () => a().preview }}
           links={{ homepage: () => a().homepage, license: () => a().license, preview: { visible: () => !!a().preview && a().installed && !a().local, branch: () => a().preview ?? "", disabled: busyApp, appName: () => a().name, onRestore: () => setPanel("restore"), onRefresh: () => reloadAppSource(a()) } }}
           status={{ phase: p, step: () => a().step, elapsed }}
           backLabel="Back" onBack={() => { setActive(null); setChooser(false); }} settingsLabel={`${a().name} settings`} onSettings={() => { setPanel(null); setAppSettingsTab("General"); setAppSettingsOpen(a().id); }}
           actions={pageActions}
+          collapse={() => state().settings.collapse_actions}
           panels={<><Show when={panel() === "install"}><div class="inline-panel"><p>Setup may install system components through mise and requires network access.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={confirmInstall}>Confirm</button></div></div></Show><Show when={panel() === "restore"}><div class="inline-panel"><p>Reinstall this app from the marketplace's default branch? The preview build is replaced. Settings and user data are preserved.</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp()} onClick={() => { setPanel(null); restoreApp(a()); }}>Restore</button></div></div></Show><For each={a().actions.filter(item => item.confirm && panel() === `action:${item.id}`)}>{item => <div class="inline-panel"><p>Run {item.label}?</p><div><button class="button" onClick={() => setPanel(null)}>Cancel</button><button class="button primary" disabled={busyApp() || !a().installed} onClick={() => { setPanel(null); void run(() => api.runAction(a().id, item.id)); }}>Confirm</button></div></div>}</For></>}
-          faq={() => a().faq}
+           faq={() => a().faq}
           metadata={{ type: "marketplace", root: () => state().settings.root, id: () => a().id, appVersion: () => a().version_app, updateAvailable: () => a().update_available, latestVersion: () => a().version_latest, upstreamVersion: () => resolvedUpstreamVersion(a()), local: () => a().local, recipeVersion: () => a().version_installed, revealPath: () => reveal("app", a().id), checkUpdates: () => void run(() => api.checkUpdates()) }} />}>
           <AppSettingsPage name={() => a().name} targetId={() => a().id} backLabel={() => "← back to app"} onBack={() => { if (dirty(a()) && !confirm("Unsaved settings changes will be lost. Leave without saving?")) return; setAppSettingsOpen(null); }} tabs={() => appTabs(a())} currentTab={() => currentTab(a())} onTab={tab => setAppSettingsTab(tab)} tabLabel={tabLabel} save={{ visible: () => dirty(a()), disabled: busyApp, onSave: () => saveDraft(a()) }}
             beforeFields={<>
@@ -1201,6 +1735,17 @@ type AppMainAction = { id: string; label: () => string; className: () => string;
         </div>
       </Show>
     </main>
+    <For each={terminalIds()}>{id => <AppTerminal
+      id={id}
+      listenersReady={terminalListenersReady}
+      active={() => terminalIsActive(id)}
+      slot={() => terminalSlots()[id]}
+      registerSession={registerTerminalSession}
+      onReady={setTerminalHandle}
+      onHeader={lines => terminalHeaders.set(id, lines)}
+      onError={setRequestError}
+      onFailure={failTerminal}
+    />}</For>
       <Show when={requestError() || currentApp()?.last_error || state().marketplace.error}>
       <div class="toasts">
         <Show when={requestError()}><div class="toast error-banner" role="alert">{sentence(requestError())}</div></Show>
@@ -1308,7 +1853,7 @@ function SuggestionPicker(props: { field: AppSetting; value: string; onInsert: (
   });
   const line = (s: SettingSuggestion) => {
     const example = s.example ?? "";
-    const value = example && /[\s"']/.test(example) ? `"${example.replaceAll('"', '\\"')}"` : example;
+    const value = example && /[\s"']/.test(example) ? `"${example.replace(/"/g, '\\"')}"` : example;
     return `${s.name}=${value}`;
   };
   return (
@@ -1358,6 +1903,6 @@ function LogText(props: { line: string }) {
   const text = () => props.line.startsWith("$ ") ? props.line.slice(1) : props.line;
   return <><Show when={props.line.startsWith("$ ")}><span class="prompt">$</span></Show>{text() || "\u00a0"}</>;
 }
-function Icon(props: { name: "menu" | "gridPlus" | "close" | "min" | "max" | "pencil" | "trash" | "reload" | "download" | "eye" | "back" | "gear" }) {
-  return <svg viewBox="0 0 16 16" aria-hidden="true">{props.name === "menu" ? <path d="M2 4h12M2 8h12M2 12h12" /> : props.name === "trash" ? <><path d="M2.6 4.4h10.8" /><path d="M6.2 4.4V2.9h3.6v1.5" /><path d="M4.1 4.4l.7 8.1a1.1 1.1 0 0 0 1.1 1h4.2a1.1 1.1 0 0 0 1.1-1l.7-8.1" /><path d="M6.7 7v4M9.3 7v4" /></> : props.name === "gridPlus" ? <><rect x="1.5" y="1.5" width="5" height="5" rx="1" /><rect x="9.5" y="1.5" width="5" height="5" rx="1" /><rect x="1.5" y="9.5" width="5" height="5" rx="1" /><path d="M12 9v5m-2.5-2.5h5" /></> : props.name === "close" ? <path d="m4 4 8 8m0-8-8 8" /> : props.name === "min" ? <path d="M3 8h10" /> : props.name === "max" ? <rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1" /> : props.name === "reload" ? <><path d="M13 8a5 5 0 1 1-1.5-3.6" /><path d="M13.2 2.6v3.2h-3.2" /></> : props.name === "download" ? <><path d="M8 2.4v7.2" /><path d="m5 7 3 3 3-3" /><path d="M2.8 12.6h10.4" /></> : props.name === "eye" ? <><path d="M1.6 8s2.4-4.1 6.4-4.1S14.4 8 14.4 8s-2.4 4.1-6.4 4.1S1.6 8 1.6 8Z" /><circle cx="8" cy="8" r="2.1" /></> : props.name === "back" ? <><path d="M13 8H3.2" /><path d="m7 3.8-4.2 4.2L7 12.2" /></> : props.name === "gear" ? <><path d="M6.6 1.7h2.8l.4 1.7c.5.2.9.5 1.3.8l1.7-.5 1.4 2.4-1.2 1.3c.1.4.1.9 0 1.3l1.2 1.3-1.4 2.4-1.7-.5c-.4.3-.8.6-1.3.8l-.4 1.7H6.6l-.4-1.7c-.5-.2-.9-.5-1.3-.8l-1.7.5-1.4-2.4 1.2-1.3a5.3 5.3 0 0 1 0-1.3L1.8 6.1l1.4-2.4 1.7.5c.4-.3.8-.6 1.3-.8z" /><circle cx="8" cy="8" r="2" /></> : <><path d="M10.4 3.1 13 5.7" /><path d="M2.4 13.6 3.3 10 10.6 2.7a1.3 1.3 0 0 1 1.8 0l.9.9a1.3 1.3 0 0 1 0 1.8L6 12.8l-3.6.8Z" /></>}</svg>;
+function Icon(props: { name: "menu" | "gridPlus" | "plus" | "close" | "min" | "max" | "pencil" | "trash" | "reload" | "download" | "eye" | "back" | "gear" }) {
+  return <svg viewBox="0 0 16 16" aria-hidden="true">{props.name === "menu" ? <path d="M2 4h12M2 8h12M2 12h12" /> : props.name === "plus" ? <path d="M8 2.6v10.8M2.6 8h10.8" /> : props.name === "trash" ? <><path d="M2.6 4.4h10.8" /><path d="M6.2 4.4V2.9h3.6v1.5" /><path d="M4.1 4.4l.7 8.1a1.1 1.1 0 0 0 1.1 1h4.2a1.1 1.1 0 0 0 1.1-1l.7-8.1" /><path d="M6.7 7v4M9.3 7v4" /></> : props.name === "gridPlus" ? <><rect x="1.5" y="1.5" width="5" height="5" rx="1" /><rect x="9.5" y="1.5" width="5" height="5" rx="1" /><rect x="1.5" y="9.5" width="5" height="5" rx="1" /><path d="M12 9v5m-2.5-2.5h5" /></> : props.name === "close" ? <path d="m4 4 8 8m0-8-8 8" /> : props.name === "min" ? <path d="M3 8h10" /> : props.name === "max" ? <rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1" /> : props.name === "reload" ? <><path d="M13 8a5 5 0 1 1-1.5-3.6" /><path d="M13.2 2.6v3.2h-3.2" /></> : props.name === "download" ? <><path d="M8 2.4v7.2" /><path d="m5 7 3 3 3-3" /><path d="M2.8 12.6h10.4" /></> : props.name === "eye" ? <><path d="M1.6 8s2.4-4.1 6.4-4.1S14.4 8 14.4 8s-2.4 4.1-6.4 4.1S1.6 8 1.6 8Z" /><circle cx="8" cy="8" r="2.1" /></> : props.name === "back" ? <><path d="M13 8H3.2" /><path d="m7 3.8-4.2 4.2L7 12.2" /></> : props.name === "gear" ? <><path d="M6.6 1.7h2.8l.4 1.7c.5.2.9.5 1.3.8l1.7-.5 1.4 2.4-1.2 1.3c.1.4.1.9 0 1.3l1.2 1.3-1.4 2.4-1.7-.5c-.4.3-.8.6-1.3.8l-.4 1.7H6.6l-.4-1.7c-.5-.2-.9-.5-1.3-.8l-1.7.5-1.4-2.4 1.2-1.3a5.3 5.3 0 0 1 0-1.3L1.8 6.1l1.4-2.4 1.7.5c.4-.3.8-.6 1.3-.8z" /><circle cx="8" cy="8" r="2" /></> : <><path d="M10.4 3.1 13 5.7" /><path d="M2.4 13.6 3.3 10 10.6 2.7a1.3 1.3 0 0 1 1.8 0l.9.9a1.3 1.3 0 0 1 0 1.8L6 12.8l-3.6.8Z" /></>}</svg>;
 }

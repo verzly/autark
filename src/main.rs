@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod console;
 mod manifest;
 mod marketplace;
 mod local;
@@ -130,8 +131,9 @@ async fn set_mise_path(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, path
 #[tauri::command(rename_all = "snake_case")]
 async fn install_mise(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<State> {
     let inner = shared.inner().clone();
+    let task = inner.clone();
     let root = inner.root();
-    tauri::async_runtime::spawn_blocking(move || tools::install_local(&app, "mise.exe", &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
+    tauri::async_runtime::spawn_blocking(move || tools::install_local(&app, &task, "mise.exe", &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
     apps::refresh_mise(&inner);
     Ok(apps::wire(&inner))
 }
@@ -139,8 +141,9 @@ async fn install_mise(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> Cm
 #[tauri::command(rename_all = "snake_case")]
 async fn update_mise(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<State> {
     let inner = shared.inner().clone();
+    let task = inner.clone();
     let root = inner.root();
-    tauri::async_runtime::spawn_blocking(move || tools::self_update(&app, "mise.exe", &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
+    tauri::async_runtime::spawn_blocking(move || tools::self_update(&app, &task, "mise.exe", &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
     apps::refresh_mise(&inner);
     Ok(apps::wire(&inner))
 }
@@ -148,9 +151,10 @@ async fn update_mise(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> Cmd
 #[tauri::command(rename_all = "snake_case")]
 async fn install_git(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<State> {
     let inner = shared.inner().clone();
+    let task = inner.clone();
     let settings = inner.plugin_settings();
     let root = inner.root();
-    tauri::async_runtime::spawn_blocking(move || tools::install_git(&app, "git.exe", &settings, &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
+    tauri::async_runtime::spawn_blocking(move || tools::install_git(&app, &task, "git.exe", &settings, &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
     apps::refresh_mise(&inner);
     Ok(apps::wire(&inner))
 }
@@ -158,9 +162,10 @@ async fn install_git(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> Cmd
 #[tauri::command(rename_all = "snake_case")]
 async fn update_git(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<State> {
     let inner = shared.inner().clone();
+    let task = inner.clone();
     let settings = inner.plugin_settings();
     let root = inner.root();
-    tauri::async_runtime::spawn_blocking(move || tools::update_git(&app, "git.exe", &settings, &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
+    tauri::async_runtime::spawn_blocking(move || tools::update_git(&app, &task, "git.exe", &settings, &root)).await.map_err(|e| CmdError::new("internal", e.to_string()))??;
     apps::refresh_mise(&inner);
     Ok(apps::wire(&inner))
 }
@@ -224,6 +229,7 @@ async fn save_settings(
     settings.active_tab = current.active_tab.clone();
     settings.marketplace_last_refresh = current.marketplace_last_refresh;
     settings.marketplace_source = current.marketplace_source.clone();
+    settings.marketplace_channel = current.marketplace_channel.clone();
     settings.marketplace_notified_window = current.marketplace_notified_window;
     settings.wizard_complete |= current.wizard_complete;
     // The folder dialog returns the parent, so a new root means <picked>\<folder name>.
@@ -382,6 +388,25 @@ async fn refresh_marketplace(
         tauri::async_runtime::spawn_blocking(move || apps::refresh_marketplace(&handle, &task))
             .await
             .map_err(|error| CmdError::new("internal", error.to_string()))?;
+    joined?;
+    Ok(apps::wire(&inner))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn set_marketplace_channel(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    channel: String,
+    acknowledge: bool,
+) -> CmdResult<State> {
+    let inner = shared.inner().clone();
+    let task = inner.clone();
+    let handle = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        apps::set_marketplace_channel(&handle, &task, &channel, acknowledge)
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))?;
     joined?;
     Ok(apps::wire(&inner))
 }
@@ -591,6 +616,78 @@ async fn run_action(
         .await
         .map_err(|error| CmdError::new("internal", error.to_string()))??;
     Ok(apps::wire(&inner))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn open_app_terminal(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    app_id: String,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<Vec<String>> {
+    let inner = shared.inner().clone();
+    let handle = app.clone();
+    let task = inner.clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        apps::open_terminal(&handle, &task, &app_id, &session_id, cols, rows)
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))??)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn restart_app_terminal(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<Vec<String>> {
+    let inner = shared.inner().clone();
+    let handle = app.clone();
+    let task = inner.clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        apps::restart_terminal(&handle, &task, &session_id, cols, rows)
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))??)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn write_app_terminal(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, session_id: String, data: String) -> CmdResult<()> {
+    apps::write_terminal(&app, &shared, &session_id, &data)?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn resize_app_terminal(
+    shared: TauriState<'_, Arc<Shared>>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<()> {
+    apps::resize_terminal(&shared, &session_id, cols, rows)?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn close_app_terminal(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, session_id: String) -> CmdResult<()> {
+    apps::close_terminal(&app, &shared, &session_id)?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn ready_app_terminal(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, session_id: String) -> CmdResult<()> {
+    apps::ready_terminal(&app, &shared, &session_id)?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn detach_app_terminal(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, session_id: String) -> CmdResult<()> {
+    apps::detach_terminal(&app, &shared, &session_id)?;
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -865,6 +962,17 @@ fn exit_app(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<()
 }
 
 fn main() {
+    let mut raw_args = std::env::args_os();
+    let _program = raw_args.next();
+    if raw_args.next().as_deref() == Some(std::ffi::OsStr::new("--console-helper")) {
+        let session_id = raw_args.next().unwrap_or_default().to_string_lossy().into_owned();
+        let gate_mode = raw_args.next().as_deref() == Some(std::ffi::OsStr::new("--gate"));
+        if let Err(error) = console::run_helper(&session_id, gate_mode) {
+            eprintln!("Autark console operation failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = parse_args(std::env::args());
     let _ = ARGS.set(args.clone());
     tauri::Builder::default()
@@ -911,6 +1019,7 @@ fn main() {
             open_app_tab,
             close_tab,
             refresh_marketplace,
+            set_marketplace_channel,
             refresh_app_source,
             migrate_pg0,
             install_pg0,
@@ -927,6 +1036,13 @@ fn main() {
             update_all,
             start_app,
             run_action,
+            open_app_terminal,
+            restart_app_terminal,
+            write_app_terminal,
+            resize_app_terminal,
+            close_app_terminal,
+            ready_app_terminal,
+            detach_app_terminal,
             stop_app,
             open_app,
             remove_app,
@@ -1052,11 +1168,13 @@ async fn install_pg0(
     force: bool,
 ) -> CmdResult<State> {
     apps::reserve(&shared, "pg0.exe", "install")?;
-    let settings = shared.inner().plugin_settings();
+    let inner = shared.inner().clone();
+    let task = inner.clone();
+    let settings = inner.plugin_settings();
     let root = settings.root_path();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::tools::install_pg0(&handle, "pg0.exe", &settings, &root, force)
+        crate::tools::install_pg0(&handle, &task, "pg0.exe", &settings, &root, force)
     })
     .await
     .map_err(|error| CmdError::new("internal", error.to_string()))
@@ -1075,10 +1193,11 @@ async fn install_pg0(
 async fn install_bin(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<State> {
     apps::reserve(&shared, "bin.exe", "install")?;
     let settings = shared.inner().plugin_settings();
+    let task = shared.inner().clone();
     let root = settings.root_path();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::tools::install_bin(&handle, "bin.exe", &root)
+        crate::tools::install_bin(&handle, &task, "bin.exe", &root)
     })
     .await
     .map_err(|error| CmdError::new("internal", error.to_string()))
@@ -1111,10 +1230,11 @@ async fn update_bin(
 ) -> CmdResult<State> {
     apps::reserve(&shared, "bin.exe", "update")?;
     let settings = shared.inner().plugin_settings();
+    let task = shared.inner().clone();
     let root = settings.root_path();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::tools::update_bin(&handle, "bin.exe", &settings, &root, name.as_deref())
+        crate::tools::update_bin(&handle, &task, "bin.exe", &settings, &root, name.as_deref())
     })
     .await
     .map_err(|error| CmdError::new("internal", error.to_string()))
@@ -1155,10 +1275,11 @@ async fn uninstall_pg0(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> C
         return Err(error.into());
     }
     let settings = shared.inner().plugin_settings();
+    let task = shared.inner().clone();
     let root = settings.root_path();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::tools::uninstall_pg0(&handle, "pg0.exe", &settings, &root)
+        crate::tools::uninstall_pg0(&handle, &task, "pg0.exe", &settings, &root)
     })
     .await
     .map_err(|error| CmdError::new("internal", error.to_string()))

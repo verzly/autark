@@ -23,7 +23,7 @@
 .empty-state{width:min(100%,720px);margin:0 auto}.landing-app-list{display:flex;width:100%;flex-direction:column;gap:4px;margin-top:14px;text-align:left}.landing-app-row{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:#c4c4c4;text-align:left}.landing-app-row:hover{background:#171717;color:#eee}.landing-empty{margin:0;padding:10px 9px;color:#929292;font-size:12px}
 .landing-app-row small{color:#858585;font-size:10px}
 .landing-marketplace-action{justify-content:center;margin-top:5px;background:#141414;color:#aaa}.landing-marketplace-action:hover{background:#1b1b1b;color:#eee}
-.market-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;margin-top:auto}.market-actions .button{max-width:100%}.market-actions .market-action{margin-top:0}.market-actions .market-action.icon-only{width:32px;padding:0}.market-actions .update-button{position:relative;width:32px;height:32px;border-color:#655231;background:#30291c;color:#ddbd78}.market-actions .update-button:hover:not(:disabled){border-color:#8a7040;background:#3b3122;color:#f0d59b}.market-actions .update-button::after{content:"";position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:#f0c674}.market-view-action{border:0;background:transparent;color:#aaa}.market-view-action:hover:not(:disabled){background:#242424;color:#eee}
+.market-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;margin-top:auto}.market-actions .button{max-width:100%}.market-actions .market-action{margin-top:0}.market-actions .market-action.icon-only{width:32px;height:32px;min-height:32px;padding:0}.market-actions .update-button{position:relative;width:32px;height:32px;border-color:#655231;background:#30291c;color:#ddbd78}.market-actions .update-button:hover:not(:disabled){border-color:#8a7040;background:#3b3122;color:#f0d59b}.market-actions .update-button::after{content:"";position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:#f0c674}.market-actions .update-button.static::after{display:none}.market-actions .danger-button{width:32px;height:32px;border:1px solid #653131;background:#2a1717;color:#e09191}.market-actions .danger-button:hover:not(:disabled){border-color:#8a4242;background:#3a1d1d;color:#ffb3b3}.market-view-action{border:0;background:transparent;color:#aaa}.market-view-action:hover:not(:disabled){background:#242424;color:#eee}
 .app-view{flex:1;min-height:100%;gap:12px}.app-view>.metadata{margin-top:auto}.output-section{min-height:0}.output{min-height:0;max-height:none}.metadata{padding-top:2px;border-top:0}.add-tab svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}.actions>.button:has(svg){display:inline-flex;align-items:center;gap:6px}.actions>.button svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round}
 .app-settings-page{display:flex;flex:1;flex-direction:column;gap:20px;width:min(100%,900px);margin:0 auto}.back-button{align-self:flex-start;padding:4px 0;border:0;background:none;color:#aaa;font-size:12px}.back-button:hover{color:#fff}.app-settings-page .view-heading{display:flex;align-items:center;justify-content:space-between}.uninstall-section{margin-top:20px;padding-top:18px;border-top:1px solid #272727}.uninstall-section h2{margin:0 0 6px;font-size:13px}.uninstall-section p{margin:0 0 13px;color:#999;font-size:12px}
 .choice-opened{opacity:.62}.choice-opened:hover{opacity:.88}.opened-label{flex:none;color:#aaa;font-size:10px}
@@ -51,6 +51,7 @@
 .settings-content{display:flex;flex:1 0 auto;flex-direction:column;gap:24px;padding-bottom:24px}.settings-about-description{margin:0;color:#aaa;font-size:12px;line-height:1.5}.settings-view .about,.app-settings-page .about{margin-top:auto;padding:4px 0}
 
 .market-filters{grid-column:1/-1;display:flex;align-items:center;gap:6px;margin:0 0 12px}
+.market-filters .channel-picker{display:flex;align-items:center;gap:6px;margin-left:auto}
 .market-filter{border:0;background:transparent;color:#8a8a8a;padding:5px 11px;border-radius:7px;font:inherit;font-size:12px;cursor:pointer}
 .market-filter:hover:not(:disabled){background:#1a1a1a;color:#ddd}
 .market-filter.active{background:#232323;color:#eee}
@@ -287,3 +288,31 @@ body.is-loading{overflow:hidden}
 .suggestion-actions{display:flex;flex:none;align-items:center;gap:8px}
 .suggestion-actions .button{height:24px;padding:0 9px;font-size:11px}
 .suggestion-empty{margin:8px 9px;color:#8a8a8a;font-size:11px}
+/* Secondary app actions collect under one menu button in the app header. */
+.action-menu{position:relative}
+.action-menu>summary{display:grid;place-items:center;width:32px;height:32px;list-style:none;cursor:pointer}
+.action-menu>summary::-webkit-details-marker{display:none}
+.action-menu[open]>summary{background:#242424}
+.action-menu-list{position:absolute;right:0;top:calc(100% + 6px);z-index:30;display:flex;flex-direction:column;min-width:200px;padding:5px;border:1px solid #383838;border-radius:9px;background:#111;box-shadow:0 18px 60px #000a}
+.action-menu-item{padding:7px 10px;border:0;border-radius:6px;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.action-menu-item:hover:not(:disabled){background:#242424}
+.action-menu-item:disabled{color:var(--faint);cursor:default}
+
+/* The output pane hosts the persistent shell without changing its viewport bounds. */
+.terminal-wrap{position:relative;flex:1 1 auto;height:auto;min-height:0;max-height:none;padding:0;overflow:hidden;background:#000}
+.terminal-wrap>.terminal{position:absolute;inset:0}
+.terminal-instance{position:fixed;left:-10000px;top:0;width:960px;height:540px;overflow:hidden;visibility:hidden;pointer-events:none}
+.terminal-instance>.terminal{position:absolute;inset:0}
+/* Author display:flex would otherwise win over the hidden attribute. */
+.output-section[hidden]{display:none}
+.terminal-wrap .xterm{padding:10px 12px;height:100%}
+.terminal-wrap .xterm-viewport{background:transparent!important}
+
+/* A default shell change stays visible in the terminal menu until it is acknowledged.
+   Deliberately matches the menu's own surface, typography and compact button scale. */
+.terminal-switch-warning{margin:1px 0 5px;padding:8px 9px;border:1px solid #2b2b2b;border-radius:6px;background:#191919}
+.terminal-switch-warning p{margin:0 0 8px;color:#9a9a9a;font-size:11px;line-height:1.5}
+.terminal-switch-warning div{display:flex;justify-content:flex-end}
+.terminal-switch-warning .button{height:24px;min-height:24px;padding:0 8px;font-size:11px}
+
+.prompt-editor{overflow:auto}.prompt-editor .prompt-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.prompt-editor .field{margin:0}.prompt-editor .color-field{display:flex;align-items:center;gap:8px}.prompt-editor .color-field input[type=color]{width:38px;height:28px;padding:0;border:1px solid var(--line);border-radius:6px;background:#0a0a0a}.prompt-editor .color-field code{font-family:var(--mono);font-size:12px;color:var(--muted)}.prompt-preview-block{margin-top:12px}.prompt-preview{margin:8px 0 14px;padding:12px;border:1px solid var(--line);border-radius:8px;background:#000;font-family:var(--mono);font-size:13px;line-height:1.5;white-space:pre}.prompt-editor-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}

@@ -1,5 +1,5 @@
 export type Phase = "not_installed" | "installing" | "installed" | "starting" | "running" | "stopping" | "updating" | "removing" | "failed";
-export interface Settings { root: string; folder_name: string; force_local_mise: boolean; animations: boolean; open_tabs: string[]; active_tab: string | null; tray_enabled: boolean; start_with_windows: boolean; close_to_tray: boolean; experimental_local_apps: boolean; wizard_complete: boolean; terminal: string; developer_mode: boolean; force_terminal_operations: boolean }
+export interface Settings { root: string; folder_name: string; force_local_mise: boolean; animations: boolean; open_tabs: string[]; active_tab: string | null; tray_enabled: boolean; start_with_windows: boolean; close_to_tray: boolean; experimental_local_apps: boolean; wizard_complete: boolean; terminal: string; terminal_theme: string; terminal_prompt: { blank_line: boolean; symbol_new_line: boolean; symbol: string; user_color: string; path_color: string; symbol_color: string }; developer_mode: boolean; marketplace_channel: string; force_terminal_operations: boolean; collapse_actions: boolean }
 export interface BinEntry { name: string; path: string; version: string | null; size: number }
 export interface DetectedMise { path: string; version: string | null }
 export interface MiseInfo { available: boolean; source: string; path: string | null; version: string | null; local_path: string; bin_path: string; bin_in_path: boolean; bin: BinEntry[]; detected: DetectedMise[]; force_local: boolean }
@@ -25,6 +25,8 @@ export interface State {
   marketplace: { path: string; url: string; exists: boolean; refreshing: boolean; last_refresh: number | null; source: string; error: { code: string; message: string } | null };
   apps: AppState[]; operations: { app_id: string; kind: string }[]; busy: boolean; mise: MiseInfo; bin: BinInfo; git: GitInfo; terminal: { bash: string | null; sh: string | null }; pg0: { available: boolean; version: string | null; path: string | null; installation: string; source: string | null; used_by: string[] };
 }
+export type TerminalLifecycleState = "booting" | "ready" | "managed" | "interactive" | "exited" | "error";
+export interface TerminalStateEvent { app_id: string; session_id: string; state: TerminalLifecycleState; message?: string }
 export const mockMode = () => import.meta.env.DEV && !("__TAURI_INTERNALS__" in window);
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -56,6 +58,7 @@ export const api = {
   closeTab: (app_id: string) => invoke<State>("close_tab", { app_id }),
   openAppTab: (app_id: string) => invoke<State>("open_app_tab", { app_id }),
   refreshMarketplace: () => invoke<State>("refresh_marketplace"),
+  setMarketplaceChannel: (channel: string, acknowledge: boolean) => invoke<State>("set_marketplace_channel", { channel, acknowledge }),
   refreshAppSource: (app_id: string, source?: string) => invoke<State>("refresh_app_source", { app_id, source: source ?? null }),
   migratePg0: (app_id: string, to_shared: boolean) => invoke<State>("migrate_pg0", { app_id, to_shared }),
   checkUpdates: () => invoke<State>("check_updates"),
@@ -67,6 +70,13 @@ export const api = {
   startApp: (app_id: string) => invoke<State>("start_app", { app_id }),
   stopApp: (app_id: string) => invoke<State>("stop_app", { app_id }),
   runAction: (app_id: string, action_id: string) => invoke<State>("run_action", { app_id, action_id }),
+  openAppTerminal: (app_id: string, session_id: string, cols: number, rows: number) => invoke<string[]>("open_app_terminal", { app_id, session_id, cols, rows }),
+  restartAppTerminal: (session_id: string, cols: number, rows: number) => invoke<string[]>("restart_app_terminal", { session_id, cols, rows }),
+  writeAppTerminal: (session_id: string, data: string) => invoke<void>("write_app_terminal", { session_id, data }),
+  resizeAppTerminal: (session_id: string, cols: number, rows: number) => invoke<void>("resize_app_terminal", { session_id, cols, rows }),
+  closeAppTerminal: (session_id: string) => invoke<void>("close_app_terminal", { session_id }),
+  readyAppTerminal: (session_id: string) => invoke<void>("ready_app_terminal", { session_id }),
+  detachAppTerminal: (session_id: string) => invoke<void>("detach_app_terminal", { session_id }),
   openApp: (app_id: string) => invoke<State>("open_app", { app_id }),
   removeApp: (app_id: string, confirm: string) => invoke<State>("remove_app", { app_id, confirm }),
   resetAutark: (confirm: string) => invoke<State>("reset_autark", { confirm }),
@@ -89,6 +99,21 @@ export const api = {
     if (!isTauri()) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     return listen<State>("state", event => fn(event.payload));
+  },
+  onTerminalOutput: async (fn: (event: { app_id: string; session_id: string; data: string }) => void) => {
+    if (!isTauri()) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<{ app_id: string; session_id: string; data: string }>("terminal-output", event => fn(event.payload));
+  },
+  onTerminalRequest: async (fn: (event: { app_id: string }) => void) => {
+    if (!isTauri()) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<{ app_id: string }>("terminal-request", event => fn(event.payload));
+  },
+  onTerminalState: async (fn: (event: TerminalStateEvent) => void) => {
+    if (!isTauri()) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<TerminalStateEvent>("terminal-state", event => fn(event.payload));
   },
   onLog: async (fn: (event: { app_id: string; line: string }) => void) => {
     if (!isTauri()) return () => {};

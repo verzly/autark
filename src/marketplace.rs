@@ -17,6 +17,23 @@ pub fn dir(root: &Path) -> PathBuf {
 /// Records which source the working tree came from, so a restart can return to the default branch.
 const APPLIED: &str = ".autark-source";
 
+/// Catalogue channels the shared clone can follow. Empty is the default branch (stable).
+pub const CHANNELS: [&str; 3] = ["", "insider", "dev"];
+
+/// Validates a channel name and maps the explicit `stable` name to the default branch.
+/// Developer mode may also point the clone at any marketplace branch.
+pub fn channel(requested: &str, allow_branch: bool) -> Result<String> {
+    let value = requested.trim();
+    let value = if value == "stable" { "" } else { value };
+    if CHANNELS.contains(&value) {
+        return Ok(value.to_string());
+    }
+    if allow_branch && matches!(Source::parse(value)?, Source::Branch(_)) {
+        return Ok(value.to_string());
+    }
+    bail!("invalid_argument: '{requested}' is not a marketplace channel");
+}
+
 /// What the session asked the clone to track: the default branch, a branch, or a pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {

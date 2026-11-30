@@ -87,12 +87,20 @@ Commands (`invoke`, snake_case args):
 | `close_tab` | `app_id` | `State` |
 | `open_app_tab` | `app_id` | `State` |
 | `refresh_marketplace` | — | `State` |
+| `set_marketplace_channel` | `channel: "" \| "insider" \| "dev"` (`"stable"` maps to `""`) or any branch name in developer mode, `acknowledge: bool` | `State` |
 | `check_updates` | — | `State` |
 | `install_app` | `app_id`, `approve_effects: bool` | `State` |
 | `update_app` | `app_id`, `approve_effects: bool` | `State` |
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
+| `open_app_terminal` | `app_id`, unique `session_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment) | Header lines (`string[]`) |
+| `restart_app_terminal` | `session_id`, `cols`, `rows` (replaces an idle console's shell with the current terminal setting; refuses while a job runs) | Header lines (`string[]`) |
+| `write_app_terminal` | `session_id`, `data` (keystrokes or terminal protocol replies for the running shell) | — |
+| `resize_app_terminal` | `session_id`, `cols`, `rows` | — |
+| `close_app_terminal` | `session_id` (idempotent) | — |
+| `ready_app_terminal` | `session_id` (renderer has parsed the header and startup output) | — |
+| `detach_app_terminal` | `session_id` (renderer unavailable; does not close an active job) | — |
 | `stop_app` | `app_id` | `State` |
 | `open_app` | `app_id` | `State` |
 | `remove_app` | `app_id`, `confirm: string` | `State` |
@@ -108,7 +116,38 @@ Commands (`invoke`, snake_case args):
 Errors are `{ code, message }` with `code` in `operation_in_progress`, `approval_required`,
 `confirm_required`, `invalid_argument`, `marketplace_missing`, `app_not_found`, `internal`.
 
-Events: `state: State`, `log: { app_id: string, line: string }`.
+Events: `state: State`, `log: { app_id: string, line: string }`,
+`terminal-output: { app_id: string, session_id: string, data: string }`,
+`terminal-request: { app_id: string }`,
+`terminal-state: { app_id: string, session_id: string, state: string, message?: string }`.
+
+Each app or builtin console has one persistent xterm model and a unique backend session.
+The backend registers the session before forwarding PTY output, so startup protocol replies
+have a writable target. Stale output, resizes and closes cannot affect a replacement session.
+Switching pages parks the model without closing its shell; hidden models still parse output
+and answer protocol queries, but retain their last valid geometry. The header is written once
+inside the terminal before buffered PTY output is released.
+
+The selected shell paints its own prompt and emits a session-scoped OSC marker when it is idle,
+so the console is usable without typing and the launcher knows when it may take the foreground.
+It does so automatically: at a verified prompt it clears a half-typed line and runs
+`autark-console`, which starts a blocking `--console-helper` instance of the same executable.
+Renderer readiness alone does not grant foreground ownership. cmd has no prompt hook, so it
+keeps starting the helper at boot.
+
+Launcher operations pass structured argv, cwd and environment snapshots through session-local
+job files, not simulated typing. Child output and the echoed real command go through the same
+ConPTY and scrollback. Job status reports actual child PIDs and exit codes separately from
+terminal text; cancellation targets the job process tree. When a finite job ends the helper
+releases the console and the shell prompt returns; the command is also queued into the shell's
+own history at its next prompt where the shell offers one (bash, PowerShell), and skipped for
+`sh` and `cmd`.
+
+Typing goes straight to the PTY while the helper releases, so manual input keeps its order.
+Bootstrap files are session-local; user shell profiles are not modified. Console control files use
+an explicit shared base directory because recipe environments can override TEMP.
+Full WebView destruction is not transparently recoverable by replaying historical terminal bytes,
+so a console whose page is gone is replaced on the next open; a console with a running job is not. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in. The terminal picker also offers a prompt style: shell default, the built-in Autark theme, or Custom. Custom edits the blank line, the symbol, whether the symbol starts a new line, and the user, path and symbol colours, with a live preview. Changing the style keeps open consoles on their previous prompt and offers the same Update open tabs action to restart idle ones. Closing the Custom editor returns to the picker where it opened, so the update offer stays reachable.
 
 ### Types
 
@@ -189,6 +228,15 @@ interface State {
   the Install action.
 - Marketplace refresh is manual. Without a marketplace clone, `apps` is empty and the UI offers "Load
   marketplace" instead of a crash.
+- The catalogue follows one channel: `Stable` (the default branch), `Insider` or `Dev`. The choice is
+  remembered in `settings.json` as `marketplace_channel` and applied to the shared clone on start, on
+  refresh and before a recipe refresh. Switching channels refreshes the clone and reloads the catalogue;
+  `dev` and `insider` recipes may be unpublished, so production mode asks first (developer mode does not)
+  and the view shows a `preview` pill while a preview channel is active. Developer mode also accepts any
+  branch name, which the marketplace view exposes as a `Branch...` button; the clone then follows that
+  branch until another channel is picked.
+- A catalogue channel is not a per-app preview source: previews stay per app, and a broken recipe in the
+  catalogue only removes that app from the list.
 - Local apps are never updated from the marketplace. Duplicate ids receive `-2`, `-3`, and later suffixes.
 - The `+` chooser lists installed apps first, then marketplace apps; a marketplace app that is not installed
   gets a tab with the Install action.
@@ -209,7 +257,8 @@ chrome, no scrollbars on the chrome row.
   with a refresh action, plus the last refresh time.
 - App panel: title row with name and version (`1.2.3` / `1.2.4` with an "update" badge), status line with
   step progress and elapsed time, action row (Install/Update, Start, Stop, Open, Remove), settings fields,
-  output console (monospace, capped height, auto-follow, Clear).
+  output terminal (xterm.js over a ConPTY shell started in the app folder with the manifest
+  environment, same font and selection colours as the rest of the app, Copy and Clear).
 - Empty state: wordmark `autark`, one line of copy, and the `+` chooser trigger.
 - A settings tab (gear icon left of the tab strip) holds root folder, marketplace refresh, "Update all",
   version list per installed app, license/source links.
