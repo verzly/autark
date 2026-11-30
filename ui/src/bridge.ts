@@ -5,6 +5,7 @@ export interface DetectedMise { path: string; version: string | null }
 export interface MiseInfo { available: boolean; source: string; path: string | null; version: string | null; local_path: string; bin_path: string; bin_in_path: boolean; bin: BinEntry[]; detected: DetectedMise[]; force_local: boolean }
 export interface GitExternal { path: string; version: string | null; from_mise: boolean }
 export interface GitInfo { installed: boolean; version: string | null; path: string | null; external: GitExternal | null }
+export interface AutarkUpdate { current: string; latest: string; available: boolean; supported: boolean }
 export interface BinInfo { available: boolean; installed: boolean; external: boolean; path: string | null; local_path: string; install_dir: string; detected: DetectedMise[] }
 export interface AppSetting { key: string; label: string; kind: "text" | "multiline" | "number" | "port" | "boolean" | "path" | "file" | "folders"; default: unknown; help?: string | null; group?: string | null; docs?: string | null; suggestions?: SettingSuggestion[] }
 export interface SettingSuggestion { name: string; example?: string | null; docs?: string | null; help?: string | null }
@@ -62,6 +63,8 @@ export const api = {
   refreshAppSource: (app_id: string, source?: string) => invoke<State>("refresh_app_source", { app_id, source: source ?? null }),
   migratePg0: (app_id: string, to_shared: boolean) => invoke<State>("migrate_pg0", { app_id, to_shared }),
   checkUpdates: () => invoke<State>("check_updates"),
+  checkAutarkUpdate: () => invoke<AutarkUpdate>("check_autark_update"),
+  installAutarkUpdate: () => invoke<void>("install_autark_update"),
   installApp: (app_id: string, approve_effects: boolean) => invoke<State>("install_app", { app_id, approve_effects }),
   updateApp: (app_id: string, approve_effects: boolean) => invoke<State>("update_app", { app_id, approve_effects }),
   reinstallApp: (app_id: string, approve_effects: boolean) => invoke<State>("reinstall_app", { app_id, approve_effects }),

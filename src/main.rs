@@ -9,6 +9,7 @@ mod prefs;
 mod settings;
 mod terminal;
 mod tools;
+mod update;
 
 use apps::{Phase, SetupKind, Shared, State};
 use prefs::Prefs;
@@ -961,6 +962,42 @@ fn exit_app(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> CmdResult<()
     Ok(())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn check_autark_update() -> CmdResult<update::AutarkUpdate> {
+    tauri::async_runtime::spawn_blocking(update::check)
+        .await
+        .map_err(|error| CmdError::new("update_check_failed", error.to_string()))?
+        .map_err(CmdError::from)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn install_autark_update(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+) -> CmdResult<()> {
+    if cfg!(debug_assertions) {
+        return Err(CmdError::new(
+            "update_unsupported",
+            "Self-update is only available in release builds.",
+        ));
+    }
+    let (target, _) = tauri::async_runtime::spawn_blocking(update::download_latest)
+        .await
+        .map_err(|error| CmdError::new("update_download_failed", error.to_string()))?
+        .map_err(CmdError::from)?;
+    let inner = shared.inner().clone();
+    apps::stop_all(&inner);
+    if let Err(error) = update::restart_with(&target) {
+        let _ = std::fs::remove_file(&target);
+        return Err(error.into());
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.exit(0);
+    });
+    Ok(())
+}
+
 fn main() {
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
@@ -1053,7 +1090,9 @@ fn main() {
             cancel_operation,
             reveal_path,
             open_url,
-            exit_app
+            exit_app,
+            check_autark_update,
+            install_autark_update
         ])
         .setup(|app| {
             let handle = app.handle().clone();

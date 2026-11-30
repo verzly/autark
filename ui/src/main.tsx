@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
+import type { AppSetting, AppState, AutarkUpdate, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
 import { api, mockMode } from "./bridge";
 
 type PromptTheme = Settings["terminal_prompt"];
@@ -334,6 +334,10 @@ export default function App() {
     });
   });
   const [version, setVersion] = createSignal("dev");
+  const [autarkUpdate, setAutarkUpdate] = createSignal<AutarkUpdate | null>(null);
+  const [autarkUpdateBusy, setAutarkUpdateBusy] = createSignal(false);
+  const [autarkUpdateConfirm, setAutarkUpdateConfirm] = createSignal(false);
+  const [autarkUpdateError, setAutarkUpdateError] = createSignal("");
   createEffect(() => { if (chooser()) queueMicrotask(() => dialogInput?.focus()); });
   createEffect(() => {
     const app = currentApp();
@@ -693,6 +697,45 @@ export default function App() {
       else if (!pending && terminal !== previous && terminalSessions.size > 0) setTerminalSwitchFrom(previous);
       return next;
     });
+  };
+  const checkAutarkUpdate = async () => {
+    setAutarkUpdateBusy(true);
+    setAutarkUpdateError("");
+    setAutarkUpdateConfirm(false);
+    try {
+      if (mockMode()) {
+        setAutarkUpdate({ current: version(), latest: "2026.12.1", available: true, supported: true });
+      } else {
+        setAutarkUpdate(await api.checkAutarkUpdate());
+      }
+    } catch (error) {
+      setAutarkUpdateError(errText(error));
+    } finally {
+      setAutarkUpdateBusy(false);
+    }
+  };
+  const installAutarkUpdate = async () => {
+    setAutarkUpdateConfirm(false);
+    setAutarkUpdateError("");
+    if (mockMode()) {
+      setAutarkUpdateError("Self-update requires the Windows launcher.");
+      return;
+    }
+    setAutarkUpdateBusy(true);
+    try {
+      await api.installAutarkUpdate();
+    } catch (error) {
+      setAutarkUpdateError(errText(error));
+      setAutarkUpdateBusy(false);
+    }
+  };
+  const autarkUpdateText = () => {
+    const update = autarkUpdate();
+    if (!update) return "Check GitHub for the latest release.";
+    if (!update.supported) return "Self-update is available in release builds only.";
+    return update.available
+      ? `Version v${update.latest} is available. You are running v${update.current}.`
+      : `You are running the latest release (v${update.latest}).`;
   };
   const migratePg0 = (app: AppState, toShared: boolean) => void run(async () => {
     const target = toShared ? "Autark's shared folder" : `${app.name}'s own folder`;
@@ -1600,6 +1643,21 @@ const AppMainPage = (props: {
         <Show when={settingsTab() === "About"}>
           <section class="settings-about">
             <p class="settings-about-description">Autark is a portable launcher for managing and running your apps. Every app comes from a marketplace manifest or a local file you add, and installs into its own folder with its own tools.</p>
+            <div class="autark-update">
+              <div class="autark-update-copy">
+                <h3>Autark updates</h3>
+                <p class="settings-muted">{autarkUpdateText()}</p>
+                <Show when={autarkUpdateError()}><p class="settings-muted autark-update-error">{autarkUpdateError()}</p></Show>
+              </div>
+              <div class="autark-update-actions">
+                <button class="button" disabled={autarkUpdateBusy() || autarkUpdate()?.supported === false} onClick={() => void checkAutarkUpdate()}>{autarkUpdateBusy() ? "Checking..." : "Check for updates"}</button>
+                <Show when={autarkUpdate()?.supported && autarkUpdate()?.available}><button class="button primary" disabled={autarkUpdateBusy()} onClick={() => setAutarkUpdateConfirm(true)}>Update Autark</button></Show>
+              </div>
+            </div>
+            <Show when={autarkUpdateConfirm()}>
+              <div class="confirm-strip"><span>Autark will stop running apps, replace its exe and restart. Continue?</span><button class="button" onClick={() => setAutarkUpdateConfirm(false)}>Cancel</button><button class="button primary" onClick={() => void installAutarkUpdate()}>Update and restart</button></div>
+            </Show>
+            <div class="settings-about-row"><span>Version</span><b>v{version()}</b></div>
             <div class="settings-about-row"><span>License</span><b>AGPL-3.0</b></div>
             <div class="settings-about-row"><span>Source</span><button onClick={() => openUrl("https://github.com/verzly/autark")}>github.com/verzly/autark</button></div>
             <div class="settings-about-row"><span>Marketplace</span><button onClick={() => openUrl("https://github.com/verzly/autark-marketplace")}>github.com/verzly/autark-marketplace</button></div>
