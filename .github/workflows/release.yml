@@ -89,6 +89,36 @@ jobs:
           "release_tag=v$version" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "release_commit=$(git rev-parse HEAD)" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
 
+      - name: Create release tag
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.validate-version.outputs.release_tag }}
+          RELEASE_COMMIT: ${{ steps.validate-version.outputs.release_commit }}
+        run: |
+          # Tag the release commit now, before the long build. GitHub refuses to
+          # create a tag or release for a commit that changes workflow files
+          # relative to the default branch, so waiting until after the build can
+          # race with another workflow change landing on master.
+          $existing = @(git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG")
+          if ($LASTEXITCODE -ne 0) { throw "git ls-remote failed: $LASTEXITCODE" }
+
+          if ($existing.Count -gt 0) {
+            $remote = ($existing[0] -split '\s+')[0]
+            if ($remote -cne $env:RELEASE_COMMIT) {
+              throw "Tag $env:RELEASE_TAG already exists at $remote, not $env:RELEASE_COMMIT. Delete or move it before releasing."
+            }
+            Write-Host "Tag $env:RELEASE_TAG already exists at the release commit."
+            exit 0
+          }
+
+          # update-ref creates a plain tag without invoking tag.gpgSign or an editor.
+          git update-ref "refs/tags/$env:RELEASE_TAG" $env:RELEASE_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "git update-ref failed: $LASTEXITCODE" }
+
+          git push origin "refs/tags/$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { throw "git push tag failed: $LASTEXITCODE" }
+
       - name: Verify native build prerequisites
         shell: pwsh
         run: |
@@ -117,9 +147,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.validate-version.outputs.release_tag }}
-          target_commitish: ${{ steps.validate-version.outputs.release_commit }}
           files: |
             dist/autark-windows-x64.exe
             dist/autark-windows-x64.exe.sha256
           generate_release_notes: true
-          skip_if_release_exists: true
