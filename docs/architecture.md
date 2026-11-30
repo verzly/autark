@@ -94,10 +94,13 @@ Commands (`invoke`, snake_case args):
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
-| `open_app_terminal` | `app_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment) | — |
-| `write_app_terminal` | `app_id`, `data` (keystrokes for the running shell) | — |
-| `resize_app_terminal` | `app_id`, `cols`, `rows` | — |
-| `close_app_terminal` | `app_id` | — |
+| `open_app_terminal` | `app_id`, unique `session_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment) | Header lines (`string[]`) |
+| `restart_app_terminal` | `session_id`, `cols`, `rows` (replaces an idle console's shell with the current terminal setting; refuses while a job runs) | Header lines (`string[]`) |
+| `write_app_terminal` | `session_id`, `data` (keystrokes or terminal protocol replies for the running shell) | — |
+| `resize_app_terminal` | `session_id`, `cols`, `rows` | — |
+| `close_app_terminal` | `session_id` (idempotent) | — |
+| `ready_app_terminal` | `session_id` (renderer has parsed the header and startup output) | — |
+| `detach_app_terminal` | `session_id` (renderer unavailable; does not close an active job) | — |
 | `stop_app` | `app_id` | `State` |
 | `open_app` | `app_id` | `State` |
 | `remove_app` | `app_id`, `confirm: string` | `State` |
@@ -114,7 +117,37 @@ Errors are `{ code, message }` with `code` in `operation_in_progress`, `approval
 `confirm_required`, `invalid_argument`, `marketplace_missing`, `app_not_found`, `internal`.
 
 Events: `state: State`, `log: { app_id: string, line: string }`,
-`terminal-output: { app_id: string, data: string }`.
+`terminal-output: { app_id: string, session_id: string, data: string }`,
+`terminal-request: { app_id: string }`,
+`terminal-state: { app_id: string, session_id: string, state: string, message?: string }`.
+
+Each app or builtin console has one persistent xterm model and a unique backend session.
+The backend registers the session before forwarding PTY output, so startup protocol replies
+have a writable target. Stale output, resizes and closes cannot affect a replacement session.
+Switching pages parks the model without closing its shell; hidden models still parse output
+and answer protocol queries, but retain their last valid geometry. The header is written once
+inside the terminal before buffered PTY output is released.
+
+The selected shell paints its own prompt and emits a session-scoped OSC marker when it is idle,
+so the console is usable without typing and the launcher knows when it may take the foreground.
+It does so automatically: at a verified prompt it clears a half-typed line and runs
+`autark-console`, which starts a blocking `--console-helper` instance of the same executable.
+Renderer readiness alone does not grant foreground ownership. cmd has no prompt hook, so it
+keeps starting the helper at boot.
+
+Launcher operations pass structured argv, cwd and environment snapshots through session-local
+job files, not simulated typing. Child output and the echoed real command go through the same
+ConPTY and scrollback. Job status reports actual child PIDs and exit codes separately from
+terminal text; cancellation targets the job process tree. When a finite job ends the helper
+releases the console and the shell prompt returns; the command is also queued into the shell's
+own history at its next prompt where the shell offers one (bash, PowerShell), and skipped for
+`sh` and `cmd`.
+
+Typing goes straight to the PTY while the helper releases, so manual input keeps its order.
+Bootstrap files are session-local; user shell profiles are not modified. Console control files use
+an explicit shared base directory because recipe environments can override TEMP.
+Full WebView destruction is not transparently recoverable by replaying historical terminal bytes,
+so a console whose page is gone is replaced on the next open; a console with a running job is not. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in. The terminal picker also offers a prompt style: shell default, the built-in Autark theme, or Custom. Custom edits the blank line, the symbol, whether the symbol starts a new line, and the user, path and symbol colours, with a live preview. Changing the style keeps open consoles on their previous prompt and offers the same Update open tabs action to restart idle ones. Closing the Custom editor returns to the picker where it opened, so the update offer stays reachable.
 
 ### Types
 

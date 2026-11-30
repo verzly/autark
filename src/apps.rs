@@ -11,17 +11,52 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 static CANCEL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub enum AppChild {
+    Native(Child),
+    Managed(u32),
+}
+
+impl AppChild {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Native(child) => child.id(),
+            Self::Managed(pid) => *pid,
+        }
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        match self {
+            Self::Native(child) => Ok(child.try_wait()?),
+            Self::Managed(pid) => crate::console::process_exit_status(*pid),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Native(child) => { let _ = child.kill(); }
+            Self::Managed(pid) => crate::console::kill_process_tree(*pid),
+        }
+    }
+
+    fn wait(&mut self) {
+        if let Self::Native(child) = self {
+            let _ = child.wait();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -488,7 +523,7 @@ pub struct Core {
 pub struct Shared {
     pub core: Mutex<Core>,
     pub operations: Mutex<HashMap<String, Operation>>,
-    pub children: Mutex<HashMap<String, Child>>,
+    pub children: Mutex<HashMap<String, AppChild>>,
     /// Live shells behind the output pane, one per open app page.
     pub terminals: Mutex<HashMap<String, crate::terminal::Session>>,
 }
@@ -792,11 +827,19 @@ pub fn emit_state(app: &AppHandle, shared: &Shared) {
 }
 
 pub fn log(app: &AppHandle, app_id: &str, line: impl Into<String>) {
+    let line = line.into();
+    if let Some(shared) = app.try_state::<Arc<Shared>>() {
+        let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(session) = terminals.values().find(|session| session.app_id() == app_id) {
+            let _ = session.queue_log(&line);
+            return;
+        }
+    }
     let _ = app.emit(
         "log",
         LogLine {
             app_id: app_id.to_string(),
-            line: line.into(),
+            line,
         },
     );
 }
@@ -1012,7 +1055,6 @@ fn set_phase(app: &AppHandle, shared: &Shared, id: &str, phase: Phase) {
 }
 
 fn step_begin(app: &AppHandle, shared: &Shared, id: &str, index: u32, total: u32, name: &str) {
-    log(app, id, format!("[{index}/{total}] {name}"));
     mutate(app, shared, id, |record| {
         record.step = Some(StepInfo {
             index,
@@ -1042,6 +1084,8 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     if snapshot.phase == Phase::Running || snapshot.phase == Phase::Starting {
         bail!("stop the app before running setup");
     }
+    require_terminal_gate(app, shared, id, false)?;
+    close_idle_terminal_for_mutation(app, shared, id)?;
     let mut manifest = snapshot.manifest.clone();
     let mut values = snapshot.settings.clone();
     let mut preview = snapshot.preview.clone();
@@ -1133,18 +1177,18 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
 
         index += 1;
         step_begin(app, shared, id, index, total, "Installing tools");
-        ensure_mise(app, id, &root, force_local_mise)?;
+        ensure_mise(app, shared, id, &root, force_local_mise)?;
         let mut command = mise_command(&root, force_local_mise);
         command.arg("--cd").arg(&app_dir).arg("install");
         apply_environment(&mut command, &root, &app_dir, &manifest, &values)?;
         command.current_dir(&app_dir);
-        run_streaming(app, id, "mise install".to_string(), command)?;
+        run_streaming(app, shared, id, "mise install".to_string(), command, "operation", false)?;
     }
 
     if let Some(source) = manifest.setup.source.clone() {
         index += 1;
         step_begin(app, shared, id, index, total, "Fetching source");
-        sync_source(app, id, &root, &app_dir, &manifest, &values, &source, target_source_ref.as_deref())?;
+        sync_source(app, shared, id, &root, &app_dir, &manifest, &values, &source, target_source_ref.as_deref())?;
     }
 
     for step in manifest.setup.steps.clone() {
@@ -1158,6 +1202,7 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
         step_begin(app, shared, id, index, total, &step.name);
         match run_step(
             app,
+            shared,
             id,
             &root,
             &app_dir,
@@ -1242,6 +1287,7 @@ fn write_mise_toml(app_dir: &Path, manifest: &Manifest) -> Result<()> {
 
 fn run_step(
     app: &AppHandle,
+    shared: &Shared,
     id: &str,
     root: &Path,
     app_dir: &Path,
@@ -1275,11 +1321,12 @@ fn run_step(
         label.push(' ');
         label.push_str(&args.join(" "));
     }
-    run_streaming(app, id, label, command)
+    run_streaming(app, shared, id, label, command, "operation", false)
 }
 
 fn sync_source(
     app: &AppHandle,
+    shared: &Shared,
     id: &str,
     root: &Path,
     app_dir: &Path,
@@ -1298,7 +1345,7 @@ fn sync_source(
             let mut command = tools::new_command("git");
             command.arg("-C").arg(&dir).args(&args);
             apply_environment(&mut command, root, app_dir, manifest, values)?;
-            run_streaming(app, id, format!("git {}", args.join(" ")), command)?;
+            run_streaming(app, shared, id, format!("git {}", args.join(" ")), command, "operation", false)?;
         }
     } else {
         if dir.exists() {
@@ -1316,7 +1363,7 @@ fn sync_source(
             target.as_str(),
         ]);
         apply_environment(&mut command, root, app_dir, manifest, values)?;
-        run_streaming(app, id, "git clone".to_string(), command)?;
+        run_streaming(app, shared, id, "git clone".to_string(), command, "operation", false)?;
     }
     if let Some(target_ref) = target_ref.filter(|target_ref| *target_ref != source.branch) {
         for args in [
@@ -1327,7 +1374,7 @@ fn sync_source(
             let mut command = tools::new_command("git");
             command.arg("-C").arg(&dir).args(&args);
             apply_environment(&mut command, root, app_dir, manifest, values)?;
-            run_streaming(app, id, format!("git {}", args.join(" ")), command)?;
+            run_streaming(app, shared, id, format!("git {}", args.join(" ")), command, "operation", false)?;
         }
     }
     Ok(())
@@ -1389,7 +1436,7 @@ fn mise_available(root: &Path, force_local: bool) -> bool {
     tools::probe(&settings).available
 }
 
-fn ensure_mise(app: &AppHandle, id: &str, root: &Path, force_local: bool) -> Result<()> {
+fn ensure_mise(app: &AppHandle, shared: &Shared, id: &str, root: &Path, force_local: bool) -> Result<()> {
     if mise_available(root, force_local) {
         return Ok(());
     }
@@ -1397,11 +1444,11 @@ fn ensure_mise(app: &AppHandle, id: &str, root: &Path, force_local: bool) -> Res
         bail!("invalid_argument: MISE_BIN does not point to a working mise");
     }
     log(app, id, "mise was not found, downloading a local copy");
-    tools::install_local(app, id, root)
+    tools::install_local(app, shared, id, root)
 }
 
-pub fn run_tool_streaming(app: &AppHandle, id: &str, label: String, command: Command) -> Result<()> {
-    run_streaming(app, id, label, command)
+pub fn run_tool_streaming(app: &AppHandle, shared: &Shared, id: &str, label: String, command: Command) -> Result<()> {
+    run_streaming(app, shared, id, label, command, "operation", true)
 }
 
 pub fn refresh_mise(shared: &Arc<Shared>) {
@@ -1491,117 +1538,154 @@ fn apply_environment(
     Ok(())
 }
 
-/// Runs a command in its own console, which stays open after Autark exits.
-/// The runner reports the exit code through a file, so the caller keeps the
-/// same success and failure handling as a piped command.
-fn run_in_terminal(app: &AppHandle, id: &str, label: &str, command: Command) -> Result<()> {
-    let root = Settings::load_or_default().root_path();
-    let dir = root.join("runtime").join("terminal");
-    // A token per run, so a command left over from an earlier run cannot report
-    // its exit code into this run's file.
-    let run = format!("{id}-{}", run_token());
-    let exit_file = dir.join(format!("{run}.exit"));
-    let _ = std::fs::remove_file(&exit_file);
-    log(app, id, "running in a separate terminal, which stays open");
-    let mut child = crate::terminal::run_detached(&root, &run, label, &command, &exit_file)?;
-    let code = loop {
-        if is_cancelled(id) {
-            let pid = child.id().to_string();
-            let _ = tools::new_command("taskkill")
-                .args(["/PID", &pid, "/T", "/F"])
-                .output();
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&exit_file);
-            bail!("cancelled: operation cancelled");
+/// The command line as the shell would show it: quotes only where needed.
+fn render_command(command: &Command) -> String {
+    let quote = |text: &std::ffi::OsStr| {
+        let text = text.to_string_lossy();
+        if text.contains(' ') || text.contains('"') {
+            format!("\"{}\"", text.replace('"', "\\\""))
+        } else {
+            text.into_owned()
         }
-        if let Ok(text) = std::fs::read_to_string(&exit_file) {
-            let _ = std::fs::remove_file(&exit_file);
-            break text.trim().parse::<i32>().unwrap_or(1);
-        }
-        if let Some(status) = child.try_wait()? {
-            // The window was closed before the command wrote its exit code.
-            bail!("the terminal was closed before `{label}` finished: {status}");
-        }
-        thread::sleep(Duration::from_millis(250));
     };
-    if code != 0 {
-        bail!("child command failed: exited with code {code}");
-    }
-    Ok(())
+    let mut parts = vec![quote(command.get_program())];
+    parts.extend(command.get_args().map(quote));
+    parts.join(" ")
 }
 
-/// A token that changes for every call, used to keep run files apart.
-fn run_token() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    format!("{nanos:x}{count:x}")
+/// A bash-safe version of the command for the shell's own history: quote everything
+/// that the shell would otherwise split or unescape, including Windows paths.
+fn render_shell_command(command: &Command) -> String {
+    let quote = |text: &std::ffi::OsStr| {
+        let text = text.to_string_lossy();
+        if text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+,".contains(c)) {
+            text.into_owned()
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    let mut parts = vec![quote(command.get_program())];
+    parts.extend(command.get_args().map(quote));
+    parts.join(" ")
 }
 
 fn run_streaming(
     app: &AppHandle,
+    shared: &Shared,
     id: &str,
     label: String,
-    mut command: Command,
+    command: Command,
+    kind: &str,
+    inherit_env: bool,
 ) -> Result<()> {
-    log(app, id, format!("$ {label}"));
-    if Settings::load_or_default().force_terminal_operations {
-        return run_in_terminal(app, id, &label, command);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start `{label}`"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut readers = Vec::new();
-    if let Some(stream) = stdout {
-        let handle = app.clone();
-        let app_id = id.to_string();
-        readers.push(thread::spawn(move || {
-            stream_lines(stream, false, &handle, &app_id)
-        }));
-    }
-    if let Some(stream) = stderr {
-        let handle = app.clone();
-        let app_id = id.to_string();
-        readers.push(thread::spawn(move || {
-            stream_lines(stream, true, &handle, &app_id)
-        }));
-    }
-    let status = loop {
+    let started = std::time::Instant::now();
+    let echo = render_command(&command);
+    let mut taking_over = false;
+    let (session_id, token) = loop {
         if is_cancelled(id) {
-            let pid = child.id().to_string();
-            let _ = tools::new_command("taskkill")
-                .args(["/PID", &pid, "/T", "/F"])
-                .output();
-            let _ = child.kill();
-            let _ = child.wait();
-            for reader in readers {
-                let _ = reader.join();
-            }
             bail!("cancelled: operation cancelled");
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(session) = terminals.values_mut().find(|session| session.app_id() == id) {
+            let state = session.gate_state();
+            if session.is_ready() || (kind == "stop" && state == "app_running") {
+                let session_id = session.session_id().to_string();
+                session.queue_log(&format!("$ {echo}"))?;
+                // Write the entry before the job starts. A fast job can finish and print
+                // its prompt before this caller resumes, and that prompt reads the file.
+                if kind != "app" {
+                    // bash strips backslashes from an unquoted history entry, so its own
+                    // recalled Windows paths would fail. Quoting keeps the entry runnable.
+                    let history = if session.shell() == "bash" {
+                        render_shell_command(&command)
+                    } else {
+                        echo.clone()
+                    };
+                    session.record_history(&history);
+                }
+                let token = session.submit_operation(&command, kind, inherit_env, app, id)?;
+                break (session_id, token);
+            } else if session.can_take_over() {
+                if !taking_over {
+                    session.start_gate()?;
+                    taking_over = true;
+                }
+            } else if matches!(state, "managed" | "app_running" | "cancelling") && kind != "stop" {
+                bail!("terminal is busy with a foreground job");
+            }
+        } else {
+            let _ = app.emit("terminal-request", TerminalRequest { app_id: id.to_string() });
         }
+        if started.elapsed() > Duration::from_secs(30) {
+            bail!("terminal is unavailable; open its console and try again");
+        }
+        drop(terminals);
         thread::sleep(Duration::from_millis(250));
     };
-    for reader in readers {
-        let _ = reader.join();
+    let dir = crate::console::session_path(&session_id)?;
+    let wait_started = std::time::Instant::now();
+    loop {
+        {
+            let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+            let session = terminals.get(&session_id)
+                .ok_or_else(|| anyhow::anyhow!("terminal session ended while waiting for the job"))?;
+            if matches!(session.gate_state(), "error" | "exited") {
+                bail!("terminal helper became unavailable while waiting for the job");
+            }
+        }
+        if is_cancelled(id) {
+            let _ = std::fs::write(dir.join(format!("{token}.cancel")), b"cancel");
+        }
+        if let Some(status) = crate::console::read_status(&session_id, &token)? {
+            if matches!(status.state.as_str(), "Exited" | "Cancelled" | "SpawnFailed") {
+                let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+                let session = terminals.get_mut(&session_id)
+                    .ok_or_else(|| anyhow::anyhow!("terminal session ended before job completion"))?;
+                let state = session.gate_state();
+                if state == "error" || state == "exited" {
+                    bail!("terminal helper became unavailable during job completion");
+                }
+                // A finite takeover ends when the helper hands the console back to the shell.
+                if kind != "app" && state != "interactive" {
+                    if wait_started.elapsed() > Duration::from_secs(20) {
+                        bail!("terminal helper did not release the completed job");
+                    }
+                    drop(terminals);
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            }
+            match status.state.as_str() {
+                "Exited" => {
+                    let code = status.code.unwrap_or(-1);
+                    if code != 0 {
+                        bail!("child command failed: exited with code {code}");
+                    }
+                    return Ok(());
+                }
+                "Cancelled" => {
+                    bail!("cancelled: operation cancelled");
+                }
+                "SpawnFailed" => {
+                    bail!("cannot start `{label}`: {}", status.message.unwrap_or_default());
+                }
+                "Started" => {
+                    if kind == "app" {
+                        return Ok(());
+                    }
+                }
+                _ => bail!("terminal helper returned an unknown job status"),
+            }
+        } else if wait_started.elapsed() > Duration::from_secs(20) {
+            bail!("terminal helper did not publish job status");
+        }
+        thread::sleep(Duration::from_millis(100));
     }
-    if !status.success() {
-        bail!("child command failed: {status}");
-    }
-    Ok(())
+}
+
+#[derive(Clone, serde::Serialize)]
+struct TerminalRequest {
+    app_id: String,
 }
 
 fn stream_lines<R: Read>(stream: R, is_error: bool, app: &AppHandle, app_id: &str) {
@@ -1670,7 +1754,7 @@ fn kill_child(shared: &Shared, id: &str) {
 
 pub fn start(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
     reserve(shared, id, "start")?;
-    let result = start_inner(app, shared, id);
+    let result = require_terminal_gate(app, shared, id, false).and_then(|_| start_inner(app, shared, id));
     release(shared, id);
     result
 }
@@ -1681,6 +1765,7 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
         .cloned().ok_or_else(|| anyhow::anyhow!("invalid_argument: unknown action"))?;
     reserve(shared, id, "action")?;
     let result = (|| {
+        require_terminal_gate(app, shared, id, false)?;
         let settings = shared.plugin_settings();
         let root = settings.root_path();
         let app_dir = manifest::app_dir(&root, id);
@@ -1706,7 +1791,7 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
             label.push(' ');
             label.push_str(&args.join(" "));
         }
-        run_streaming(app, id, label, command)?;
+        run_streaming(app, shared, id, label, command, "operation", false)?;
         if let Some(url) = action.url {
             let url = manifest::expand(&url, &root, &app_dir, &values)?;
             if let Err(error) = tauri_plugin_opener::open_url(&url, None::<&str>) {
@@ -1720,68 +1805,282 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
     result
 }
 
-/// Opens the shell behind an app's output pane, replacing a previous one.
+/// Opens a shell session behind an app's output pane.
 pub fn open_terminal(
     app: &AppHandle,
     shared: &Arc<Shared>,
     id: &str,
+    session_id: &str,
     cols: u16,
     rows: u16,
-) -> Result<()> {
-    let record = find_record(shared, id)?;
+) -> Result<Vec<String>> {
+    let prior_session = {
+        let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        if terminals.contains_key(session_id) {
+            bail!("invalid_argument: terminal session already exists");
+        }
+        terminals.iter().find(|(_, session)| session.app_id() == id)
+            .map(|(old_id, session)| (old_id.clone(), session.gate_state()))
+    };
+    if let Some((old_id, state)) = prior_session {
+        // A ready console is closed politely; an interactive one has no renderer left
+        // (the page that owned it is gone), so it can never be reached again.
+        // Anything running a job stays untouched: its child must finish first.
+        if !matches!(state, "ready" | "interactive" | "booting" | "error") {
+            bail!("terminal session is {state}; finish or cancel the running job, then reopen the app");
+        }
+        let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mut old) = terminals.remove(&old_id) {
+            if state == "ready" {
+                old.shutdown_idle(app)?;
+            }
+        }
+    }
     let settings = shared.plugin_settings();
     let root = settings.root_path();
-    let app_dir = manifest::app_dir(&root, id);
-    let values = record.settings.clone();
-    let shells = {
+    let (record, shells, builtin) = {
         let core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
-        core.terminal.clone()
+        let record = core.records.iter().find(|record| record.manifest.id == id).cloned();
+        let builtin = if record.is_none() {
+            let version = match id.to_ascii_lowercase().as_str() {
+                "mise.exe" => Some(core.mise.version.clone()),
+                "git.exe" => Some(core.git.version.clone()),
+                "pg0.exe" => Some(core.pg0.version.clone()),
+                "bin.exe" => Some(None),
+                _ => {
+                    let entry = core.mise.bin.iter().find(|entry| entry.name.eq_ignore_ascii_case(id) && Path::new(&entry.path).is_file());
+                    entry.map(|entry| entry.version.clone())
+                }
+            };
+            version.map(|version| (id.to_string(), version))
+        } else {
+            None
+        };
+        (record, core.terminal.clone(), builtin)
     };
-    // A throwaway command carries the same environment the app gets, so the
-    // shell sees the recipe variables and resolves the app-local tools.
-    let mut probe = tools::new_command("cmd.exe");
-    apply_environment(&mut probe, &root, &app_dir, &record.manifest, &values)?;
-    let envs = probe
+    let (app_dir, app_name, app_version, isolated_env, probe) = if let Some(record) = record {
+        let app_dir = manifest::app_dir(&root, id);
+        let mut probe = tools::new_command("cmd.exe");
+        apply_environment(&mut probe, &root, &app_dir, &record.manifest, &record.settings)?;
+        (app_dir, record.manifest.name, record.manifest.version, true, probe)
+    } else if let Some((name, version)) = builtin {
+        let mut probe = tools::new_command("cmd.exe");
+        tools::environment(&mut probe, &root);
+        (root.clone(), name, version.unwrap_or_default(), false, probe)
+    } else {
+        bail!("invalid_argument: unknown app or built-in console target");
+    };
+    let envs: Vec<(OsString, OsString)> = probe
         .get_envs()
         .filter_map(|(key, value)| {
             value.map(|value| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.to_string_lossy().into_owned(),
-                )
+                (key.to_os_string(), value.to_os_string())
             })
         })
         .collect::<Vec<_>>();
-    // The pane opens like Autark's own terminal: what runs here and where.
-    log(app, id, format!("{} v{}", record.manifest.name, record.manifest.version));
-    log(app, id, app_dir.display().to_string());
-    log(app, id, "Autark bin and mise shims are on PATH".to_string());
-    log(app, id, String::new());
+    // Return the pane header separately from shell output.
+    let header = vec![
+        if app_version.is_empty() { app_name } else { format!("{app_name} v{app_version}") },
+        app_dir.display().to_string(),
+        "Autark bin and mise shims are on PATH".to_string(),
+    ];
     let session =
-        crate::terminal::open_session(app, id, &root, &app_dir, &settings.terminal, &shells, &envs, cols, rows)?;
+        crate::terminal::open_session(&root, &app_dir, id, session_id, &settings.terminal, &shells, &envs, isolated_env, &settings.terminal_theme, &settings.terminal_prompt, cols, rows)?;
     let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
-    // Dropping the old session kills its shell.
-    terminals.insert(id.to_string(), session);
+    if terminals.contains_key(session_id) {
+        bail!("invalid_argument: terminal session already exists");
+    }
+    terminals.insert(session_id.to_string(), session);
+    terminals.get_mut(session_id).unwrap().start_output(app, id.to_string(), session_id.to_string());
+    Ok(header)
+}
+
+/// Replace an idle console's shell with the current terminal setting, keeping its session id
+/// so the renderer can reuse the same terminal model.
+pub fn restart_terminal(
+    app: &AppHandle,
+    shared: &Arc<Shared>,
+    session_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<Vec<String>> {
+    let (app_id, state) = {
+        let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        let session = terminals
+            .get(session_id)
+            .ok_or_else(|| anyhow::anyhow!("invalid_argument: terminal session not found"))?;
+        (session.app_id().to_string(), session.gate_state())
+    };
+    if !matches!(state, "ready" | "interactive" | "booting" | "error") {
+        bail!("terminal session is {state}; finish or cancel the running job, then switch the terminal type");
+    }
+    {
+        let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        // Dropping the old session closes its shell before the new one starts.
+        terminals.remove(session_id);
+    }
+    open_terminal(app, shared, &app_id, session_id, cols, rows)
+}
+
+pub fn write_terminal(app: &AppHandle, shared: &Shared, id: &str, data: &str) -> Result<()> {
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    let session = terminals.get_mut(id).ok_or_else(|| anyhow::anyhow!("invalid_argument: terminal session not found"))?;
+    session.write(app, data)
+}
+
+pub fn resize_terminal(shared: &Shared, id: &str, cols: u16, rows: u16) -> Result<()> {
+    let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    let session = terminals.get(id).ok_or_else(|| anyhow::anyhow!("invalid_argument: terminal session not found"))?;
+    session.resize(cols, rows)
+}
+
+pub fn close_terminal(app: &AppHandle, shared: &Shared, id: &str) -> Result<()> {
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(session) = terminals.get_mut(id) else { return Ok(()) };
+    if session.gate_state() == "ready" {
+        let mut session = terminals.remove(id).unwrap();
+        session.shutdown_idle(app)?;
+    } else {
+        session.mark_detached();
+    }
     Ok(())
 }
 
-pub fn write_terminal(shared: &Shared, id: &str, data: &str) {
+pub fn ready_terminal(app: &AppHandle, shared: &Shared, session_id: &str) -> Result<()> {
     let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(session) = terminals.get_mut(id) {
-        session.write(data);
+    let session = terminals.get_mut(session_id).ok_or_else(|| anyhow::anyhow!("invalid_argument: terminal session not found"))?;
+    session.ready(app)?;
+    Ok(())
+}
+
+pub fn require_terminal_gate(app: &AppHandle, shared: &Shared, id: &str, allow_app: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut requested = false;
+    // PowerShell repaints its prompt while accepting the takeover line, so the marker can
+    // look idle again. One takeover per call keeps a second helper from being spawned.
+    let mut taking_over = false;
+    loop {
+        {
+            let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(session) = terminals.values_mut().find(|session| session.app_id() == id) {
+                if session.is_ready() {
+                    return Ok(());
+                }
+                if allow_app && session.gate_state() == "app_running" {
+                    return Ok(());
+                }
+                if session.can_take_over() {
+                    if !taking_over {
+                        session.start_gate()?;
+                        taking_over = true;
+                    }
+                } else {
+                    match session.gate_state() {
+                        "booting" | "interactive" => {}
+                        "error" => bail!("terminal foreground gate failed; close and reopen its console"),
+                        "managed" | "app_running" | "cancelling" | "releasing" => {
+                            bail!("terminal is busy with a foreground job")
+                        }
+                        _ => {}
+                    }
+                }
+            } else if !requested {
+                let _ = app.emit("terminal-request", TerminalRequest { app_id: id.to_string() });
+                requested = true;
+            }
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            bail!("terminal foreground gate did not become ready");
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
-pub fn resize_terminal(shared: &Shared, id: &str, cols: u16, rows: u16) {
-    let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(session) = terminals.get(id) {
-        session.resize(cols, rows);
+fn close_idle_terminal_for_mutation(app: &AppHandle, shared: &Shared, id: &str) -> Result<()> {
+    let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(session_id) = terminals.iter().find(|(_, session)| session.app_id() == id)
+        .map(|(session_id, _)| session_id.clone()) else { return Ok(()) };
+    let session = terminals.get(&session_id).unwrap();
+    if session.gate_state() != "ready" {
+        bail!("terminal session is {}; refusing to remove its working directory", session.gate_state());
     }
+    let mut session = terminals.remove(&session_id).unwrap();
+    session.shutdown_idle(app)
 }
 
-pub fn close_terminal(shared: &Shared, id: &str) {
+pub fn detach_terminal(app: &AppHandle, shared: &Shared, session_id: &str) -> Result<()> {
     let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
-    terminals.remove(id);
+    let session = terminals.get_mut(session_id).ok_or_else(|| anyhow::anyhow!("invalid_argument: terminal session not found"))?;
+    session.detach(app);
+    Ok(())
+}
+
+fn start_managed_app(app: &AppHandle, shared: &Shared, id: &str, command: Command) -> Result<u32> {
+    let began = std::time::Instant::now();
+    let mut taking_over = false;
+    let (session_id, token) = loop {
+        if is_cancelled(id) {
+            bail!("cancelled: operation cancelled");
+        }
+        let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((session_id, session)) = terminals.iter_mut().find(|(_, session)| session.app_id() == id) {
+            if session.is_ready() {
+                let session_id = session_id.clone();
+                let token = session.submit_operation(&command, "app", false, app, id)?;
+                break (session_id, token);
+            } else if session.can_take_over() {
+                if !taking_over {
+                    session.start_gate()?;
+                    taking_over = true;
+                }
+            } else if matches!(session.gate_state(), "managed" | "app_running" | "cancelling") {
+                bail!("terminal is busy with a foreground job");
+            }
+        } else {
+            let _ = app.emit("terminal-request", TerminalRequest { app_id: id.to_string() });
+        }
+        if began.elapsed() > Duration::from_secs(30) {
+            bail!("terminal is unavailable; open its console and try again");
+        }
+        drop(terminals);
+        thread::sleep(Duration::from_millis(250));
+    };
+    let dir = crate::console::session_path(&session_id)?;
+    let wait_started = std::time::Instant::now();
+    loop {
+        {
+            let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+            let session = terminals.get(&session_id)
+                .ok_or_else(|| anyhow::anyhow!("terminal session ended during app startup"))?;
+            if matches!(session.gate_state(), "error" | "exited") {
+                bail!("terminal helper became unavailable during app startup");
+            }
+        }
+        if is_cancelled(id) {
+            let _ = fs::write(dir.join(format!("{token}.cancel")), b"cancel");
+        }
+        if let Some(status) = crate::console::read_status(&session_id, &token)? {
+            match status.state.as_str() {
+                "Started" => {
+                    let pid = status.pid.context("terminal helper omitted the app process id")?;
+                    return Ok(pid);
+                }
+                "SpawnFailed" => {
+                    bail!("cannot start app: {}", status.message.unwrap_or_default());
+                }
+                "Cancelled" => {
+                    bail!("cancelled: operation cancelled");
+                }
+                "Exited" => {
+                    bail!("app exited during startup with code {}", status.code.unwrap_or(-1));
+                }
+                _ => bail!("terminal helper returned an unknown app startup status"),
+            }
+        } else if wait_started.elapsed() > Duration::from_secs(20) {
+            bail!("terminal helper did not publish app startup status");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
@@ -1798,8 +2097,6 @@ fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
     let settings = shared.plugin_settings();
     let root = settings.root_path();
     let force_local_mise = settings.force_local_mise;
-    // With the forced terminal the app gets its own console window instead of a pipe.
-    let detached = settings.force_terminal_operations;
     let app_dir = manifest::app_dir(&root, id);
     let manifest = record.manifest.clone();
     let values = record.settings.clone();
@@ -1823,10 +2120,7 @@ fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
     };
     command.args(&args);
     apply_environment(&mut command, &root, &app_dir, &manifest, &values)?;
-    command.current_dir(&app_dir).stdin(Stdio::null());
-    if !detached {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    }
+    command.current_dir(&app_dir);
 
     let mut echo = program.clone();
     for arg in &args {
@@ -1852,29 +2146,12 @@ fn start_inner(app: &AppHandle, shared: &Arc<Shared>, id: &str) -> Result<()> {
     }
 
     set_phase(app, shared, id, Phase::Starting);
-    let mut child = if detached {
-        // Its own console, with the Autark banner; the wrapper exits with the app.
-        crate::terminal::app_window(&root, id, &echo, &command)?
-    } else {
-        command
-            .spawn()
-            .with_context(|| format!("cannot start {}", manifest.name))?
-    };
-    if let Some(stream) = child.stdout.take() {
-        let handle = app.clone();
-        let app_id = id.to_string();
-        thread::spawn(move || stream_lines(stream, false, &handle, &app_id));
-    }
-    if let Some(stream) = child.stderr.take() {
-        let handle = app.clone();
-        let app_id = id.to_string();
-        thread::spawn(move || stream_lines(stream, true, &handle, &app_id));
-    }
+    let pid = start_managed_app(app, shared, id, command)?;
     shared
         .children
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(id.to_string(), child);
+        .insert(id.to_string(), AppChild::Managed(pid));
 
     let url = manifest
         .launch
@@ -1996,7 +2273,7 @@ fn run_stop_command(app: &AppHandle, shared: &Shared, id: &str) {
         label.push(' ');
         label.push_str(&args.join(" "));
     }
-    if let Err(error) = run_streaming(app, id, label, command) {
+    if let Err(error) = run_streaming(app, shared, id, label, command, "stop", false) {
         log(app, id, format!("shutdown command failed: {error:#}"));
     }
 }
@@ -2053,7 +2330,9 @@ pub fn remove(app: &AppHandle, shared: &Arc<Shared>, id: &str, confirm: &str) ->
         bail!("confirm_required: type REMOVE to confirm removal");
     }
     reserve(shared, id, "remove")?;
-    let result = remove_inner(app, shared, id);
+    let result = require_terminal_gate(app, shared, id, false)
+        .and_then(|_| close_idle_terminal_for_mutation(app, shared, id))
+        .and_then(|_| remove_inner(app, shared, id));
     release(shared, id);
     result
 }
