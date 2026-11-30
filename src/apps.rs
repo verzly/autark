@@ -1085,7 +1085,8 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
         bail!("stop the app before running setup");
     }
     require_terminal_gate(app, shared, id, false)?;
-    close_idle_terminal_for_mutation(app, shared, id)?;
+    // Setup writes app files and installs tools; it does not delete the app folder,
+    // so keep the existing console instead of ending it and losing its scrollback.
     let mut manifest = snapshot.manifest.clone();
     let mut values = snapshot.settings.clone();
     let mut preview = snapshot.preview.clone();
@@ -1581,6 +1582,7 @@ fn run_streaming(
     let started = std::time::Instant::now();
     let echo = render_command(&command);
     let mut taking_over = false;
+    let mut requested = false;
     let (session_id, token) = loop {
         if is_cancelled(id) {
             bail!("cancelled: operation cancelled");
@@ -1613,8 +1615,11 @@ fn run_streaming(
             } else if matches!(state, "managed" | "app_running" | "cancelling") && kind != "stop" {
                 bail!("terminal is busy with a foreground job");
             }
-        } else {
+        } else if !requested {
+            // The UI retries a failed console on this request. Emit it once so a
+            // failed mount cannot be restarted on every 250 ms poll.
             let _ = app.emit("terminal-request", TerminalRequest { app_id: id.to_string() });
+            requested = true;
         }
         if started.elapsed() > Duration::from_secs(30) {
             bail!("terminal is unavailable; open its console and try again");
