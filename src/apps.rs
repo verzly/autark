@@ -1259,6 +1259,11 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
 }
 
 pub fn install(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Result<()> {
+    // An update can run while the app still holds its Python environment. Stop the
+    // app and its leftover process tree before setup replaces files under it.
+    if kind == SetupKind::Update {
+        stop_inner(app, shared, id)?;
+    }
     let result = setup(app, shared, id, kind);
     if let Err(error) = &result {
         let info = ErrorInfo::from_error(error);
@@ -1627,6 +1632,7 @@ fn run_streaming(
     };
     let dir = crate::console::session_path(&session_id)?;
     let wait_started = std::time::Instant::now();
+    let mut release_started: Option<std::time::Instant> = None;
     loop {
         {
             let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
@@ -1650,7 +1656,8 @@ fn run_streaming(
                 }
                 // A finite takeover ends when the helper hands the console back to the shell.
                 if kind != "app" && state != "interactive" {
-                    if wait_started.elapsed() > Duration::from_secs(20) {
+                    let started = *release_started.get_or_insert_with(std::time::Instant::now);
+                    if started.elapsed() > Duration::from_secs(20) {
                         bail!("terminal helper did not release the completed job");
                     }
                     drop(terminals);
@@ -2281,6 +2288,29 @@ fn run_stop_command(app: &AppHandle, shared: &Shared, id: &str) {
     }
 }
 
+/// Stops every process running from this app's folder, including orphaned helpers
+/// that no longer belong to the tracked child tree.
+fn kill_app_processes(app: &AppHandle, id: &str, app_dir: &Path) {
+    let root = format!("{}\\", app_dir.to_string_lossy().replace('\'', "''"));
+    let current = std::process::id();
+    let script = format!(
+        "$dir='{root}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {current} -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) }} | ForEach-Object {{ try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; Write-Output $_.ProcessId }} catch {{ }} }}"
+    );
+    let Ok(output) = tools::new_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    else {
+        return;
+    };
+    let pids = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if !pids.is_empty() {
+        log(app, id, format!("stopped leftover process {}", pids.join(", ")));
+    }
+}
+
 /// Kills a listener left behind by a rebuilt or hard-killed Autark, when it belongs to this app.
 fn kill_leftovers(app: &AppHandle, shared: &Shared, id: &str) {
     let (root, manifest, values, app_dir) = {
@@ -2297,6 +2327,9 @@ fn kill_leftovers(app: &AppHandle, shared: &Shared, id: &str) {
             manifest::app_dir(&root, id),
         )
     };
+    // Kill every process running from the app folder, not only the one on the
+    // configured launch port: older instances can listen on other ports.
+    kill_app_processes(app, id, &app_dir);
     let Some(template) = manifest.launch.url.clone() else {
         return;
     };
