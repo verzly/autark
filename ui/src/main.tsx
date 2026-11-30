@@ -4,6 +4,8 @@ import type { AppSetting, AppState, Phase, SettingSuggestion, Settings, State, T
 import { api, mockMode } from "./bridge";
 
 type PromptTheme = Settings["terminal_prompt"];
+const SETTINGS_TABS = ["General", "Apps", "Preview", "Display", "Experimental", "About"] as const;
+type SettingsTab = typeof SETTINGS_TABS[number];
 
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
 const upstreamInFlight = new Set<string>();
@@ -80,7 +82,7 @@ export default function App() {
   const [state, setState] = createSignal<State>(previewState);
   const [active, setActive] = createSignal<string | null>(previewState.settings.active_tab ?? AUTARK_TAB);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  const [settingsTab, setSettingsTab] = createSignal<"General" | "Apps" | "Preview" | "Display" | "Experimental" | "About">("General");
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("General");
   const [settingsReturn, setSettingsReturn] = createSignal<string | null>(null);
   const [appSettingsOpen, setAppSettingsOpen] = createSignal<string | null>(null);
   const [chooser, setChooser] = createSignal(false);
@@ -106,6 +108,8 @@ export default function App() {
   const [marketplaceMenu, setMarketplaceMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [pendingChannel, setPendingChannel] = createSignal<"insider" | "dev" | null>(null);
   const closeMarketplaceMenu = () => { setMarketplaceMenu(null); setPendingChannel(null); };
+  // The settings sections hang off the menu button, opened with a right click.
+  const [settingsMenu, setSettingsMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [buffers, setBuffers] = createSignal<Record<string, string[]>>(mockMode() ? { "unsloth-studio": previewLogs } : {});
   const [terminalIds, setTerminalIds] = createSignal<string[]>([]);
@@ -228,6 +232,16 @@ export default function App() {
   const marketplaceApps = createMemo(() => state().apps.filter(a => (marketFilter() === "local" ? a.local : !a.local) && `${a.name} ${a.description} ${a.id}`.toLowerCase().includes(search().toLowerCase())));
   const showChooser = () => { setSettingsOpen(false); setActive(null); setChooser(true); setSearch(""); setSelected(0); };
   const hideChooser = () => { setChooser(false); setAutarkTab(true); setActive(AUTARK_TAB); setSearch(""); setSelected(0); setDetailApp(null); };
+  const openSettings = (tab: SettingsTab = "General") => {
+    if (!settingsOpen()) {
+      setSettingsReturn(active());
+      setSettingsOpen(true);
+      setAppSettingsOpen(null);
+      setActive(null);
+      setChooser(false);
+    }
+    setSettingsTab(tab);
+  };
   const visibleConsoleId = createMemo(() => {
     const id = active();
     const app = currentApp();
@@ -578,6 +592,17 @@ export default function App() {
       closeMarketplaceMenu();
     };
     const escape = (e: KeyboardEvent) => { if (e.key === "Escape") closeMarketplaceMenu(); };
+    const timer = setTimeout(() => window.addEventListener("mousedown", close), 0);
+    window.addEventListener("keydown", escape);
+    onCleanup(() => { clearTimeout(timer); window.removeEventListener("mousedown", close); window.removeEventListener("keydown", escape); });
+  });
+  createEffect(() => {
+    if (!settingsMenu()) return;
+    const close = (event: MouseEvent) => {
+      if ((event.target as HTMLElement | null)?.closest(".settings-menu")) return;
+      setSettingsMenu(null);
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setSettingsMenu(null); };
     const timer = setTimeout(() => window.addEventListener("mousedown", close), 0);
     window.addEventListener("keydown", escape);
     onCleanup(() => { clearTimeout(timer); window.removeEventListener("mousedown", close); window.removeEventListener("keydown", escape); });
@@ -1310,11 +1335,15 @@ const AppMainPage = (props: {
   return <div class={`app ${state().settings.animations ? "" : "no-animation"}`}>
     <header class="chrome" data-tauri-drag-region>
       <Show when={!setupRequired() && !miseScreen()}>
-      <button class={`gear ${settingsOpen() ? "selected" : ""}`} aria-label="Settings" aria-pressed={settingsOpen()} onClick={() => {
-        if (!settingsOpen()) {
-          setSettingsReturn(active());
-          setSettingsOpen(true); setSettingsTab("General"); setAppSettingsOpen(null); setActive(null); setChooser(false);
-        }
+      <button class={`gear ${settingsOpen() ? "selected" : ""}`} aria-label="Settings" title="Settings (right click to jump to a section)" aria-pressed={settingsOpen()} onClick={() => {
+        setSettingsMenu(null); setTerminalMenu(null); closeMarketplaceMenu();
+        if (!settingsOpen()) openSettings("General");
+      }} onContextMenu={e => {
+        e.preventDefault();
+        if (settingsMenu()) { setSettingsMenu(null); return; }
+        const rect = e.currentTarget.getBoundingClientRect();
+        setTerminalMenu(null); closeMarketplaceMenu();
+        setSettingsMenu({ x: rect.left, y: rect.bottom + 6 });
       }} onDblClick={() => {
         if (settingsOpen()) {
           const target = settingsReturn() ?? AUTARK_TAB;
@@ -1326,12 +1355,14 @@ const AppMainPage = (props: {
         if (marketplaceMenu()) { closeMarketplaceMenu(); return; }
         const rect = e.currentTarget.getBoundingClientRect();
         setTerminalMenu(null); setForceTerminalConfirm(false);
+        setSettingsMenu(null);
         setMarketplaceMenu({ x: rect.left, y: rect.bottom + 6 });
       }}><Icon name="gridPlus" /></button>
       <button class="add-tab terminal-launch" aria-label="Open terminal" title="Open the Autark terminal (right click to pick the shell)" onClick={openTerminal} onContextMenu={e => {
         e.preventDefault();
         const rect = e.currentTarget.getBoundingClientRect();
         if (marketplaceMenu()) closeMarketplaceMenu();
+        setSettingsMenu(null);
         setTerminalMenu(terminalMenu() ? null : { x: rect.left, y: rect.bottom + 6 });
       }}>&gt;_</button>
       <div class="tabs" role="tablist" aria-label="Open apps">
@@ -1358,6 +1389,17 @@ const AppMainPage = (props: {
         <button class="close-window" aria-label="Close" onClick={() => void windowAction("close")}><Icon name="close" /></button>
       </div>
     </header>
+    <Show when={settingsMenu()}>{menu => (
+      <div class="terminal-menu settings-menu" role="menu" aria-label="Settings sections" style={{ left: `${menu().x}px`, top: `${menu().y}px` }} onMouseDown={e => e.stopPropagation()}>
+        <span class="terminal-menu-head">Settings</span>
+        <For each={SETTINGS_TABS}>{tab =>
+          <button role="menuitemradio" aria-checked={settingsOpen() && settingsTab() === tab} onMouseDown={e => e.stopPropagation()} onClick={() => { setSettingsMenu(null); openSettings(tab); }}>
+            <span class="terminal-menu-check">{settingsOpen() && settingsTab() === tab ? "\u2713" : ""}</span>
+            <span>{tab}</span>
+          </button>
+        }</For>
+      </div>
+    )}</Show>
     <Show when={terminalMenu()}>{menu => {
       const pick = (value: string, label: string) => {
         const missing = () => (value === "sh" && !state().terminal.sh) || (value === "bash" && !state().terminal.bash);
@@ -1491,7 +1533,7 @@ const AppMainPage = (props: {
         <button class="back-button" onClick={() => { const target = settingsReturn() ?? AUTARK_TAB; setSettingsOpen(false); setActive(target); setChooser(false); setAppSettingsOpen(null); }}>← back to homepage</button>
         <div class="view-heading"><div><span class="eyebrow">AUTARK</span><h1>Settings</h1></div></div>
         <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
-          <For each={["General", "Apps", "Preview", "Display", "Experimental", "About"] as const}>{tab => <button class={`settings-tab ${settingsTab() === tab ? "active" : ""}`} role="tab" aria-selected={settingsTab() === tab} onClick={() => setSettingsTab(tab)}>{tab}</button>}</For>
+          <For each={SETTINGS_TABS}>{tab => <button class={`settings-tab ${settingsTab() === tab ? "active" : ""}`} role="tab" aria-selected={settingsTab() === tab} onClick={() => setSettingsTab(tab)}>{tab}</button>}</For>
         </nav>
         <div class="settings-content">
         <Show when={settingsTab() === "General"}>

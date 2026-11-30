@@ -236,6 +236,8 @@ interface State {
   first (developer mode does not). The marketplace page only shows the active channel, with a `Preview`
   pill while a preview channel is active. Developer mode also accepts any branch name through the menu's
   `Custom branch…` item; the clone then follows that branch until another channel is picked.
+- The menu button opens Settings on General. Its right-click menu lists the settings sections (General, Apps,
+  Preview, Display, Experimental, About) and opens the chosen one directly.
 - A catalogue channel is not a per-app preview source: previews stay per app, and a broken recipe in the
   catalogue only removes that app from the list.
 - Local apps are never updated from the marketplace. Duplicate ids receive `-2`, `-3`, and later suffixes.
