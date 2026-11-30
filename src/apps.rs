@@ -1632,6 +1632,7 @@ fn run_streaming(
     };
     let dir = crate::console::session_path(&session_id)?;
     let wait_started = std::time::Instant::now();
+    let mut release_started: Option<std::time::Instant> = None;
     loop {
         {
             let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
@@ -1655,7 +1656,8 @@ fn run_streaming(
                 }
                 // A finite takeover ends when the helper hands the console back to the shell.
                 if kind != "app" && state != "interactive" {
-                    if wait_started.elapsed() > Duration::from_secs(20) {
+                    let started = *release_started.get_or_insert_with(std::time::Instant::now);
+                    if started.elapsed() > Duration::from_secs(20) {
                         bail!("terminal helper did not release the completed job");
                     }
                     drop(terminals);
