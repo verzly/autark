@@ -904,7 +904,7 @@ export default function App() {
   // "Preview" keeps its own tab and its settings stay editable.
   const PREVIEW_TAB = "__preview";
   const tabLabel = (tab: string) => tab === PREVIEW_TAB ? "Preview" : tab;
-  const appTabs = (a: AppState) => ["General", ...new Set(a.settings_schema.map(f => f.group).filter((g): g is string => Boolean(g))), ...(a.local || !a.installed ? [] : [PREVIEW_TAB])];
+  const appTabs = (a: AppState) => ["General", ...new Set(a.settings_schema.map(f => f.group).filter((g): g is string => Boolean(g) && g !== "General")), ...(a.local || !a.installed ? [] : [PREVIEW_TAB])];
   const tabFields = (a: AppState, tab: string) => a.settings_schema.filter(f => (f.group ?? "General") === tab);
   const currentTab = (a: AppState) => appTabs(a).includes(appSettingsTab()) ? appSettingsTab() : "General";
   const restoreApp = (a: AppState) => {
@@ -1089,19 +1089,21 @@ export default function App() {
       <button class="back-button" onClick={props.onBack}>{props.backLabel()}</button>
       <div class="view-heading"><div><span class="eyebrow">{props.name().toUpperCase()}</span><h1>Settings</h1></div><Show when={props.save?.visible()}><button class="button primary" disabled={props.save?.disabled()} onClick={() => props.save?.onSave()}>{props.save?.label ?? "Save"}</button></Show></div>
       <nav class="settings-tabs" role="tablist" aria-label="App settings sections"><For each={props.tabs()}>{tab => <button class={`settings-tab ${props.currentTab() === tab ? "active" : ""}`} role="tab" aria-selected={props.currentTab() === tab} onClick={() => props.onTab(tab)}>{props.tabLabel(tab)}</button>}</For></nav>
-      {props.beforeFields}
+      {props.currentTab() === "General" ? props.beforeFields : null}
       <Show when={props.alternate?.when() ?? false} fallback={<Show when={props.fields?.().length ?? false} fallback={<p class="quiet">No settings in this tab.</p>}>
         <div class="fields"><For each={props.fields?.() ?? []}>{field => props.renderField?.(field)}</For></div>
       </Show>}>{props.alternate?.content}</Show>
-      <Show when={props.preferences?.shortcut}>{shortcut => <section class="preference-section"><h2>Shortcut</h2><p>{shortcut().description}</p>
-        <button class="button" disabled={shortcut().disabled() || shortcut().busy()} onClick={shortcut().onCreate}>Create shortcut</button>
-        <Show when={shortcut().created()}><small class="preference-note">Shortcut created on the desktop. The start options apply every time you open it.</small></Show>
-        <label class="preference-toggle"><input type="checkbox" role="switch" checked={shortcut().autostart()} onChange={e => shortcut().setAutostart(e.currentTarget.checked)} /><span><b>Also start the app</b></span></label>
-        <label class="preference-toggle"><input type="checkbox" role="switch" checked={shortcut().background()} onChange={e => shortcut().setBackground(e.currentTarget.checked)} /><span><b>Run hidden in the background</b></span></label>
-      </section>}</Show>
-      <Show when={props.preferences?.startup}>{startup => <section class="preference-section"><h2>Startup</h2><label class="preference-toggle"><input type="checkbox" role="switch" checked={startup().checked()} onChange={e => startup().onChange(e.currentTarget.checked)} /><span><b>Start when Autark starts</b></span></label></section>}</Show>
-      {operationSection("reinstall", "Reinstall app", "Reinstall", props.reinstall)}
-      {operationSection("uninstall", "Uninstall app", "Uninstall", props.uninstall, true)}
+      <Show when={props.currentTab() === "General"}>
+        <Show when={props.preferences?.shortcut}>{shortcut => <section class="preference-section"><h2>Shortcut</h2><p>{shortcut().description}</p>
+          <button class="button" disabled={shortcut().disabled() || shortcut().busy()} onClick={shortcut().onCreate}>Create shortcut</button>
+          <Show when={shortcut().created()}><small class="preference-note">Shortcut created on the desktop. The start options apply every time you open it.</small></Show>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={shortcut().autostart()} onChange={e => shortcut().setAutostart(e.currentTarget.checked)} /><span><b>Also start the app</b></span></label>
+          <label class="preference-toggle"><input type="checkbox" role="switch" checked={shortcut().background()} onChange={e => shortcut().setBackground(e.currentTarget.checked)} /><span><b>Run hidden in the background</b></span></label>
+        </section>}</Show>
+        <Show when={props.preferences?.startup}>{startup => <section class="preference-section"><h2>Startup</h2><label class="preference-toggle"><input type="checkbox" role="switch" checked={startup().checked()} onChange={e => startup().onChange(e.currentTarget.checked)} /><span><b>Start when Autark starts</b></span></label></section>}</Show>
+        {operationSection("reinstall", "Reinstall app", "Reinstall", props.reinstall)}
+        {operationSection("uninstall", "Uninstall app", "Uninstall", props.uninstall, true)}
+      </Show>
       <footer class="about"><span>Autark <b>v{version()}{import.meta.env.DEV ? " (dev)" : ""}</b></span><span>AGPL-3.0</span><button onClick={() => openUrl("https://github.com/verzly/autark")}>Source</button><button onClick={() => openUrl("https://github.com/verzly/autark-marketplace")}>Marketplace</button></footer>
     </section>;
   };
