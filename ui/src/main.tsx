@@ -271,7 +271,9 @@ export default function App() {
           if (!disposed && writer?.appId === event.app_id) writer.write(event.data);
         }))) return;
         if (!await addSubscription(api.onTerminalRequest(event => {
-          if (!disposed) ensureTerminal(event.app_id);
+          // A setup used to end the shell, blacklist the app and leave this event
+          // unable to remount it. Let the backend's request recover a failed console.
+          if (!disposed) ensureTerminal(event.app_id, true);
         }))) return;
         if (!await addSubscription(api.onTerminalState((event: TerminalStateEvent) => {
           if (disposed || terminalSessions.get(event.app_id) !== event.session_id) return;
