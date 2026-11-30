@@ -797,7 +797,7 @@ export default function App() {
     setSourceRefDrafts(d => ({ ...d, [app.id]: submitted }));
     const prefs = { ...app.prefs, source_ref };
     if (mockMode()) {
-      const effectiveRef = source_ref ?? app.latest_upstream ?? app.source_branch;
+      const effectiveRef = source_ref ?? app.source_branch;
       setState(s => ({ ...s, apps: s.apps.map(a => a.id === app.id ? { ...a, prefs, source_ref: effectiveRef, source_reinstall_required: a.installed && effectiveRef !== a.installed_source_ref } : a) }));
       clearSourceRefDraft(app.id, submitted);
       return;
@@ -1877,9 +1877,9 @@ const AppMainPage = (props: {
                 <h2>Source version</h2>
                 <p>Effective ref: <code>{a().source_ref ?? "unknown"}</code></p>
                 <Show when={a().latest_upstream}>{latest => <p>Latest release: <code>{latest()}</code></p>}</Show>
-                <p>Selected: {a().prefs.source_ref ?? "Latest release"}</p>
+                <p>Selected: {a().prefs.source_ref ?? "Default branch"}</p>
                 <div class="row-buttons">
-                  <button class="button" aria-pressed={a().prefs.source_ref === null} disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), "")}>Latest release</button>
+                  <button class="button" aria-pressed={a().prefs.source_ref === null} disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), "")}>Default branch</button>
                   <button class="button" aria-pressed={a().prefs.source_ref === a().source_branch} disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), a().source_branch ?? "")}>Branch: {a().source_branch}</button>
                 </div>
                 <label class="field"><span>Tag, branch, or commit</span><div class="field-control"><input class="search" aria-label="Tag, branch, or commit" value={sourceRefValue(a())} disabled={busy() || busyApp()} onInput={e => setSourceRefDrafts(d => ({ ...d, [a().id]: e.currentTarget.value }))} /><button class="button" disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), sourceRefValue(a()))}>Apply</button></div></label>

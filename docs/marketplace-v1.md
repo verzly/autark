@@ -85,7 +85,7 @@ README.md
 | `settings` | no | Per-app user settings, see below |
 | `setup` | yes | Everything needed to make the app runnable, see below |
 | `setup.tools` | no | Map of mise tool → version. Written to `<app>/mise.toml` and installed with `mise install` |
-| `setup.source` | no | Git source cloned into `<app>/source`; refreshed with fetch+reset, never re-cloned |
+| `setup.source` | no | Git source cloned into `<app>/source`; refreshed with fetch+reset, never re-cloned. Uses `setup.source.branch` unless the user selected an explicit source ref. `versions.json` values are release/version metadata, not Git refs. |
 | `setup.installed_check` | no | Path template; when set, the app counts as installed only if the path exists |
 | `setup.version_check` | no | Argument vector; its last non-empty stdout line is stored as the app's real version |
 | `setup.steps` | yes | Ordered commands run after tool install and source fetch |
