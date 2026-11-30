@@ -1885,7 +1885,7 @@ pub fn open_terminal(
         "Autark bin and mise shims are on PATH".to_string(),
     ];
     let session =
-        crate::terminal::open_session(&root, &app_dir, id, session_id, &settings.terminal, &shells, &envs, isolated_env, cols, rows)?;
+        crate::terminal::open_session(&root, &app_dir, id, session_id, &settings.terminal, &shells, &envs, isolated_env, &settings.terminal_theme, &settings.terminal_prompt, cols, rows)?;
     let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
     if terminals.contains_key(session_id) {
         bail!("invalid_argument: terminal session already exists");

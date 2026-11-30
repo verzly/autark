@@ -386,10 +386,9 @@ impl Session {
         }
         let mut writer = self.writer.lock().unwrap_or_else(|error| error.into_inner());
         if self.shell == "cmd" {
-            // cmd has no line-clear key and doskey may be absent from the app PATH, so the
-            // helper is called by its absolute path instead of the autark-console macro.
-            let exe = std::env::current_exe()?;
-            writer.write_all(format!("call \"{}\" --console-helper {} --gate\r", exe.display(), self.session_id).as_bytes())?;
+            // The absolute call is long enough to wrap the typed line, which leaves a blank
+            // row before cmd's next prompt. The short doskey macro from session.cmd avoids it.
+            writer.write_all(b"autark-console\r")?;
         } else if self.shell == "powershell" {
             // Module autoload can still be settling when the first prompt marker appears.
             // cmd's start/wait is a built-in and needs no PowerShell module at all.
@@ -787,6 +786,8 @@ pub fn open_session(
     shells: &tools::TerminalInfo,
     envs: &[(OsString, OsString)],
     isolated_env: bool,
+    theme: &str,
+    prompt: &crate::settings::PromptTheme,
     cols: u16,
     rows: u16,
 ) -> Result<Session> {
@@ -814,8 +815,13 @@ pub fn open_session(
             }
         }
     }
+    let prompt_theme = match theme {
+        "autark" => Some(crate::settings::PromptTheme::default()),
+        "custom" => Some(prompt.clone()),
+        _ => None,
+    };
     let mut command = portable_pty::CommandBuilder::new(program.clone());
-    let bootstrap = crate::console::bootstrap(shell, &std::env::current_exe()?, session_id, root)?;
+    let bootstrap = crate::console::bootstrap(shell, &std::env::current_exe()?, session_id, root, prompt_theme.as_ref())?;
     // Git for Windows ships a bin\sh.exe wrapper that is really bash and ignores the
     // POSIX ENV startup file. It accepts bash's --rcfile, which is how bash is started.
     let sh_is_bash = shell == "sh" && {
@@ -862,6 +868,10 @@ pub fn open_session(
         command.env("PATH", autark_path(root));
     }
     command.env("TERM", "xterm-256color");
+    command.env("AUTARK_THEME", theme);
+    if shell == "cmd" {
+        command.env("PROMPT", crate::console::cmd_prompt(session_id, prompt_theme.as_ref()));
+    }
     command.env("AUTARK_SESSION", session_id);
     // App TEMP differs from launcher TEMP; both sides must use the same control directory.
     command.env("AUTARK_CONSOLE_BASE", session_dir.parent().unwrap());

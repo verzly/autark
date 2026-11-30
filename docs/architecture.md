@@ -147,7 +147,7 @@ Typing goes straight to the PTY while the helper releases, so manual input keeps
 Bootstrap files are session-local; user shell profiles are not modified. Console control files use
 an explicit shared base directory because recipe environments can override TEMP.
 Full WebView destruction is not transparently recoverable by replaying historical terminal bytes,
-so a console whose page is gone is replaced on the next open; a console with a running job is not. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in.
+so a console whose page is gone is replaced on the next open; a console with a running job is not. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in. The terminal picker also offers a prompt style: shell default, the built-in Autark theme, or Custom. Custom edits the blank line, the symbol, whether the symbol starts a new line, and the user, path and symbol colours, with a live preview. Changing the style keeps open consoles on their previous prompt and offers the same Update open tabs action to restart idle ones. Closing the Custom editor returns to the picker where it opened, so the update offer stays reachable.
 
 ### Types
 
