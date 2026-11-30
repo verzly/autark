@@ -318,7 +318,7 @@ impl AppRecord {
         let elapsed_secs = self
             .started_at
             .map(|started| now().saturating_sub(started));
-        let source_ref = resolve_source_ref(self.prefs.source_ref.as_deref(), self.latest_upstream.as_deref(), self.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
+        let source_ref = resolve_source_ref(self.prefs.source_ref.as_deref(), self.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
         AppState {
             id: self.manifest.id.clone(),
             local: self.local,
@@ -364,9 +364,8 @@ impl AppRecord {
     }
 }
 
-fn resolve_source_ref(preference: Option<&str>, latest: Option<&str>, branch: Option<&str>) -> Option<String> {
+fn resolve_source_ref(preference: Option<&str>, branch: Option<&str>) -> Option<String> {
     preference.filter(|value| !value.trim().is_empty())
-        .or(latest)
         .or(branch)
         .map(str::to_string)
 }
@@ -376,10 +375,10 @@ mod source_ref_tests {
     use super::*;
 
     #[test]
-    fn source_ref_prefers_nonempty_preference_then_latest_then_manifest_branch() {
-        assert_eq!(resolve_source_ref(Some("v1.2"), Some("v3"), Some("main")).as_deref(), Some("v1.2"));
-        assert_eq!(resolve_source_ref(None, Some("v3"), Some("main")).as_deref(), Some("v3"));
-        assert_eq!(resolve_source_ref(Some(" "), None, Some("main")).as_deref(), Some("main"));
+    fn source_ref_prefers_nonempty_preference_then_manifest_branch() {
+        assert_eq!(resolve_source_ref(Some("v1.2"), Some("main")).as_deref(), Some("v1.2"));
+        assert_eq!(resolve_source_ref(None, Some("main")).as_deref(), Some("main"));
+        assert_eq!(resolve_source_ref(Some(" "), Some("main")).as_deref(), Some("main"));
     }
 
     #[test]
@@ -388,7 +387,7 @@ mod source_ref_tests {
         assert_eq!(versions.apps.get("demo").map(String::as_str), Some("v2"));
         let broken = serde_json::from_str::<VersionsFile>(r#"{"schema":2,"apps":{}}"#).unwrap();
         assert_ne!(broken.schema, 1);
-        assert_ne!(Some("v1").map(str::to_string), resolve_source_ref(None, Some("v2"), Some("main")));
+        assert_ne!(Some("v1").map(str::to_string), resolve_source_ref(None, Some("main")));
     }
 
     #[test]
@@ -740,7 +739,7 @@ pub fn load_catalogue(core: &mut Core) -> Vec<String> {
         let mut record = AppRecord::from_manifest(&root, &dir, manifest, in_catalogue, local);
         record.latest_upstream = core.marketplace.latest_versions.get(&record.manifest.id).cloned();
         record.source_reinstall_required = record.installed && record.installed_source_ref
-            != resolve_source_ref(record.prefs.source_ref.as_deref(), record.latest_upstream.as_deref(), record.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
+            != resolve_source_ref(record.prefs.source_ref.as_deref(), record.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
         if let Some(old) = previous.remove(&record.manifest.id) {
             if old.phase.is_busy() || old.phase == Phase::Running {
                 record.phase = old.phase;
@@ -1112,7 +1111,6 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     }
     let target_source_ref = resolve_source_ref(
         snapshot.prefs.source_ref.as_deref(),
-        snapshot.latest_upstream.as_deref(),
         manifest.setup.source.as_ref().map(|source| source.branch.as_str()),
     );
 
@@ -1248,7 +1246,7 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
         record.preview = preview;
         record.installed_source_ref = target_source_ref.clone();
         let branch = record.manifest.setup.source.as_ref().map(|source| source.branch.as_str());
-        let selected = resolve_source_ref(record.prefs.source_ref.as_deref(), record.latest_upstream.as_deref(), branch);
+        let selected = resolve_source_ref(record.prefs.source_ref.as_deref(), branch);
         record.source_reinstall_required = record.installed_source_ref != selected;
         record.phase = Phase::Installed;
         record.step = None;
@@ -2412,7 +2410,6 @@ pub fn save_app_prefs(app: &AppHandle, shared: &Shared, id: &str, prefs: Prefs) 
         record.source_reinstall_required = record.installed
             && record.installed_source_ref != resolve_source_ref(
                 record.prefs.source_ref.as_deref(),
-                record.latest_upstream.as_deref(),
                 record.manifest.setup.source.as_ref().map(|source| source.branch.as_str()),
             );
     });
