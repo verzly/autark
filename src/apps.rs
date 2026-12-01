@@ -243,7 +243,7 @@ impl AppRecord {
         // newer, so a source that points at an older branch cannot hide the
         // settings and actions the app already has. When the catalogue wins, the
         // app runs the stable recipe, so it is no longer a preview.
-        let (manifest, preview) = match Manifest::load(&app_dir) {
+        let (mut manifest, preview) = match Manifest::load(&app_dir) {
             Ok(local_recipe)
                 if installed_preview.is_some()
                     || (installed_record.is_some()
@@ -253,6 +253,7 @@ impl AppRecord {
             }
             _ => (catalogue, None),
         };
+        manifest::ensure_advanced_env(&mut manifest);
         let values = manifest::load_settings(&app_dir, &manifest);
         let prefs = prefs::load(&app_dir);
         let check = manifest
@@ -681,6 +682,86 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
+}
+
+fn backup_settings(app_dir: &std::path::Path) -> Result<Option<String>> {
+    let current = app_dir.join("settings.json");
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let name = format!("settings.json.bak-{}", now());
+    std::fs::copy(&current, app_dir.join(&name))?;
+    Ok(Some(name))
+}
+
+/// Moves values whose setting the new recipe dropped into the Advanced
+/// environment textbox, and returns what has no environment form.
+fn migrate_removed_settings(
+    old: &Manifest,
+    new: &Manifest,
+    stored: &Map<String, Value>,
+    values: &mut Map<String, Value>,
+) -> (Vec<String>, Vec<String>) {
+    let new_keys: std::collections::HashSet<&str> =
+        new.settings.iter().map(|setting| setting.key.as_str()).collect();
+    let mut migrated = Vec::new();
+    let mut dropped = Vec::new();
+    for setting in &old.settings {
+        if new_keys.contains(setting.key.as_str()) {
+            continue;
+        }
+        let Some(value) = stored.get(&setting.key) else {
+            continue;
+        };
+        let name = old.env.iter().find_map(|(name, template)| {
+            (template.trim() == format!("{{settings.{}}}", setting.key)).then(|| name.clone())
+        });
+        let Some(text) = manifest::env_text(value) else {
+            dropped.push(setting.key.clone());
+            continue;
+        };
+        let Some(name) = name else {
+            dropped.push(setting.key.clone());
+            continue;
+        };
+        if let Some(template) = new.env.get(&name) {
+            if template.contains("{settings.") {
+                dropped.push(setting.key.clone());
+                continue;
+            }
+            if template.trim() == text {
+                continue;
+            }
+        }
+        migrated.push(format!("{name}={text}"));
+    }
+    if !migrated.is_empty() {
+        let current = values
+            .get(manifest::ADVANCED_ENV)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
+        let mut text = current.clone();
+        let mut used: Vec<String> = current
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .map(|name| name.trim().to_string())
+            .collect();
+        for line in &migrated {
+            let name = line.split('=').next().unwrap_or("").trim().to_string();
+            if used.contains(&name) {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+            used.push(name);
+        }
+        values.insert(manifest::ADVANCED_ENV.to_string(), Value::String(text));
+    }
+    (migrated, dropped)
 }
 
 /// Rebuilds the catalogue from the marketplace clone plus installed app snapshots.
@@ -1254,6 +1335,35 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     ] {
         fs::create_dir_all(app_dir.join(sub))?;
     }
+    let stored = manifest::read_settings(&app_dir);
+    if !stored.is_empty() && kind == SetupKind::Update {
+        let (migrated, dropped) =
+            migrate_removed_settings(&snapshot.manifest, &manifest, &stored, &mut values);
+        if !migrated.is_empty() {
+            let names: Vec<&str> = migrated
+                .iter()
+                .map(|line| line.split('=').next().unwrap_or(""))
+                .collect();
+            log(
+                app,
+                id,
+                format!("settings moved into Advanced environment: {}", names.join(", ")),
+            );
+        }
+        if !dropped.is_empty() {
+            log(
+                app,
+                id,
+                format!(
+                    "settings dropped by the new recipe with no environment form: {}",
+                    dropped.join(", ")
+                ),
+            );
+        }
+    }
+    if let Some(name) = backup_settings(&app_dir)? {
+        log(app, id, format!("settings backed up to {name}"));
+    }
     manifest::save_settings(&app_dir, &values)?;
     manifest::snapshot_manifest(&app_dir, &manifest)?;
     // Copy the recipe icon into the app folder so the card keeps it when the
@@ -1639,6 +1749,13 @@ fn apply_environment(
             continue;
         }
         command.env(key, manifest::expand(value, root, app_dir, values)?);
+    }
+    // The Advanced environment textbox is applied last, so a line there wins
+    // over a mapped setting, a constant or a inherited variable.
+    if let Some(text) = values.get(manifest::ADVANCED_ENV).and_then(Value::as_str) {
+        for (name, value) in manifest::parse_advanced_env(text)? {
+            command.env(name, value);
+        }
     }
     Ok(())
 }
@@ -3149,6 +3266,177 @@ mod pg0_migration_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+#[cfg(test)]
+mod settings_backup_tests {
+    use super::*;
+
+    fn setting(key: &str, default: Value) -> manifest::AppSetting {
+        serde_json::from_value(serde_json::json!({
+            "key": key,
+            "label": key,
+            "kind": "number",
+            "default": default,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn backup_settings_copies_the_existing_file() {
+        let dir = std::env::temp_dir().join(format!("autark-settings-backup-{}", now()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"port":8890}"#).unwrap();
+        let name = backup_settings(&dir).unwrap().unwrap();
+        assert!(name.starts_with("settings.json.bak-"));
+        assert_eq!(
+            fs::read_to_string(dir.join(&name)).unwrap(),
+            r#"{"port":8890}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            r#"{"port":8890}"#
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn advanced_environment_wins_over_a_mapped_value() {
+        let root = std::env::temp_dir().join(format!("autark-advanced-env-{}", now()));
+        let app_dir = root.join("apps").join("demo");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut manifest = Manifest::default();
+        manifest.env.insert(
+            "HINDSIGHT_API_LLM_TIMEOUT".to_string(),
+            "600".to_string(),
+        );
+        let mut values = Map::new();
+        values.insert(
+            manifest::ADVANCED_ENV.to_string(),
+            Value::from("HINDSIGHT_API_LLM_TIMEOUT=900"),
+        );
+        let mut command = std::process::Command::new("demo.exe");
+        apply_environment(&mut command, &root, &app_dir, &manifest, &values).unwrap();
+        let value = command
+            .get_envs()
+            .find(|(name, _)| *name == "HINDSIGHT_API_LLM_TIMEOUT")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned());
+        assert_eq!(value.as_deref(), Some("900"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_advanced_environment_line_fails_the_command() {
+        let root = std::env::temp_dir().join(format!("autark-advanced-bad-{}", now()));
+        let app_dir = root.join("apps").join("demo");
+        fs::create_dir_all(&app_dir).unwrap();
+        let mut values = Map::new();
+        values.insert(manifest::ADVANCED_ENV.to_string(), Value::from("BROKEN"));
+        let mut command = std::process::Command::new("demo.exe");
+        assert!(apply_environment(&mut command, &root, &app_dir, &Manifest::default(), &values).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removed_setting_moves_into_the_advanced_textbox() {
+        let mut old = Manifest::default();
+        old.settings.push(setting("retain_wall_timeout", Value::from(7200)));
+        old.env.insert(
+            "HINDSIGHT_API_RETAIN_WALL_TIMEOUT".to_string(),
+            "{settings.retain_wall_timeout}".to_string(),
+        );
+        let mut new = Manifest::default();
+        new.settings.push(setting("unrelated", Value::from(1)));
+        new.env.insert(
+            "HINDSIGHT_API_RETAIN_WALL_TIMEOUT".to_string(),
+            "7200".to_string(),
+        );
+        manifest::ensure_advanced_env(&mut new);
+        let stored = [(
+            "retain_wall_timeout".to_string(),
+            Value::from(9000),
+        )]
+        .into_iter()
+        .collect();
+        let mut values = new.defaults();
+        let (migrated, dropped) = migrate_removed_settings(&old, &new, &stored, &mut values);
+        assert_eq!(migrated, vec!["HINDSIGHT_API_RETAIN_WALL_TIMEOUT=9000"]);
+        assert!(dropped.is_empty());
+        assert_eq!(
+            values.get(manifest::ADVANCED_ENV).and_then(Value::as_str),
+            Some("HINDSIGHT_API_RETAIN_WALL_TIMEOUT=9000")
+        );
+    }
+
+    #[test]
+    fn unchanged_value_keeps_the_recipe_literal() {
+        let mut old = Manifest::default();
+        old.settings.push(setting("retain_wall_timeout", Value::from(7200)));
+        old.env.insert(
+            "HINDSIGHT_API_RETAIN_WALL_TIMEOUT".to_string(),
+            "{settings.retain_wall_timeout}".to_string(),
+        );
+        let mut new = Manifest::default();
+        new.env.insert(
+            "HINDSIGHT_API_RETAIN_WALL_TIMEOUT".to_string(),
+            "7200".to_string(),
+        );
+        manifest::ensure_advanced_env(&mut new);
+        let stored = [("retain_wall_timeout".to_string(), Value::from(7200))]
+            .into_iter()
+            .collect();
+        let mut values = new.defaults();
+        let (migrated, dropped) = migrate_removed_settings(&old, &new, &stored, &mut values);
+        assert!(migrated.is_empty());
+        assert!(dropped.is_empty());
+        assert_eq!(
+            values.get(manifest::ADVANCED_ENV).and_then(Value::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn removed_setting_without_environment_mapping_is_reported() {
+        let mut old = Manifest::default();
+        old.settings.push(setting("maintenance_schema", Value::from(1)));
+        let new = Manifest::default();
+        let stored = [("maintenance_schema".to_string(), Value::from(2))]
+            .into_iter()
+            .collect();
+        let mut values = Map::new();
+        let (migrated, dropped) = migrate_removed_settings(&old, &new, &stored, &mut values);
+        assert!(migrated.is_empty());
+        assert_eq!(dropped, vec!["maintenance_schema"]);
+    }
+
+    #[test]
+    fn migration_keeps_a_line_the_user_already_wrote() {
+        let mut old = Manifest::default();
+        old.settings.push(setting("retain_wall_timeout", Value::from(7200)));
+        old.env.insert(
+            "HINDSIGHT_API_RETAIN_WALL_TIMEOUT".to_string(),
+            "{settings.retain_wall_timeout}".to_string(),
+        );
+        let mut new = Manifest::default();
+        manifest::ensure_advanced_env(&mut new);
+        let stored = [("retain_wall_timeout".to_string(), Value::from(9000))]
+            .into_iter()
+            .collect();
+        let mut values = new.defaults();
+        values.insert(
+            manifest::ADVANCED_ENV.to_string(),
+            Value::from("HINDSIGHT_API_RETAIN_WALL_TIMEOUT=12000"),
+        );
+        let (migrated, dropped) = migrate_removed_settings(&old, &new, &stored, &mut values);
+        assert_eq!(migrated.len(), 1);
+        assert!(dropped.is_empty());
+        assert_eq!(
+            values.get(manifest::ADVANCED_ENV).and_then(Value::as_str),
+            Some("HINDSIGHT_API_RETAIN_WALL_TIMEOUT=12000")
+        );
+    }
+}
+
 pub fn stop_all(shared: &Shared) {
     // The forced terminal exists to outlive Autark: its processes stay up on quit.
     if shared.plugin_settings().force_terminal_operations {
