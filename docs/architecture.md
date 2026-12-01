@@ -93,6 +93,7 @@ Commands (`invoke`, snake_case args):
 | `check_updates` | — | `State` |
 | `install_app` | `app_id`, `approve_effects: bool` | `State` |
 | `update_app` | `app_id`, `approve_effects: bool` | `State` |
+| `update_app_settings` | `app_id`, `approve_effects: bool` | `State` |
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
@@ -180,7 +181,8 @@ interface AppState {
   version_installed: string | null;   // recipe version recorded at install
   version_app: string | null;         // real app version read by setup.version_check
   version_latest: string | null;      // latest recipe version from the marketplace
-  update_available: boolean;
+  update_available: boolean;           // a newer upstream app version is available
+  settings_update_available: boolean;  // an installed app can opt into a catalogue settings schema
   installed: boolean;
   phase: Phase;
   settings: Record<string, unknown>;
@@ -230,6 +232,10 @@ interface State {
   the Install action.
 - Marketplace refresh is manual. Without a marketplace clone, `apps` is empty and the UI offers "Load
   marketplace" instead of a crash.
+- Reloading the marketplace discovers settings-schema updates without applying them to installed apps.
+  The separate settings action backs up user settings and adopts the catalogue's settings and environment
+  schema without running setup. Application updates keep the installed settings schema; their update
+  indicator compares upstream application versions, not recipe versions.
 - The catalogue follows one channel: `Stable` (the default branch), `Insider` or `Dev`. The choice is
   remembered in `settings.json` as `marketplace_channel` and applied to the shared clone on start, on
   refresh and before a recipe refresh. The marketplace icon's right-click menu switches the channel and

@@ -48,7 +48,7 @@ pub enum SettingKind {
     Folders,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSetting {
     pub key: String,
     pub label: String,
@@ -74,7 +74,7 @@ pub struct AppSetting {
 }
 
 /// One `NAME=value` line a multiline setting can insert.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingSuggestion {
     /// Variable name written before the `=`.
     pub name: String,
@@ -584,15 +584,6 @@ pub fn ensure_advanced_env(manifest: &mut Manifest) {
     });
 }
 
-/// Reads the stored settings map without filtering it against a manifest, so a
-/// removed key is still visible while the old file is migrated.
-pub fn read_settings(app: &Path) -> Map<String, Value> {
-    fs::read_to_string(app.join("settings.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
 /// Parses the `NAME=value` lines of an environment textbox. Later lines win.
 pub fn parse_advanced_env(text: &str) -> Result<Vec<(String, String)>> {
     let mut entries = Vec::new();
@@ -734,16 +725,6 @@ pub fn write_installed(app: &Path, version: &str, app_version: Option<&str>, sou
         source_ref: source_ref.map(str::to_string),
     };
     fs::create_dir_all(app)?;
-    fs::write(
-        app.join("installed.json"),
-        serde_json::to_string_pretty(&record)?,
-    )
-    .context("cannot write installed.json")
-}
-
-pub fn rewrite_installed_version(app: &Path, version: &str) -> Result<()> {
-    let mut record = read_installed(app).context("cannot read installed.json")?;
-    record.version = version.to_string();
     fs::write(
         app.join("installed.json"),
         serde_json::to_string_pretty(&record)?,

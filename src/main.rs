@@ -504,6 +504,35 @@ async fn update_app(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn update_app_settings(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    app_id: String,
+    approve_effects: bool,
+) -> CmdResult<State> {
+    if !approve_effects {
+        return Err(CmdError::new("approval_required", "confirm the settings schema update"));
+    }
+    let inner = shared.inner().clone();
+    let state = apps::wire(&inner);
+    let app_entry = state.apps.iter().find(|app| app.id == app_id)
+        .ok_or_else(|| CmdError::new("invalid_argument", "the app does not exist"))?;
+    if !app_entry.installed || app_entry.local || !app_entry.settings_update_available {
+        return Err(CmdError::new("invalid_argument", "settings schema update is unavailable"));
+    }
+    apps::reserve(&inner, &app_id, "settings_update")?;
+    let task = inner.clone();
+    let handle = app.clone();
+    let id = app_id.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || apps::update_settings_schema(&handle, &task, &id))
+        .await
+        .map_err(|error| CmdError::new("internal", error.to_string()));
+    apps::release(&inner, &app_id);
+    joined??;
+    Ok(apps::wire(&inner))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 async fn reinstall_app(
     app: AppHandle,
     shared: TauriState<'_, Arc<Shared>>,
@@ -1068,6 +1097,7 @@ fn main() {
             check_updates,
             install_app,
             update_app,
+            update_app_settings,
             reinstall_app,
             restore_app,
             update_all,
