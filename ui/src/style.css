@@ -273,7 +273,7 @@ body.is-loading{overflow:hidden}
 .market-detail-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:auto}
 @media(max-width:620px){.market-detail-grid{grid-template-columns:1fr;gap:18px}}
 
-.field-control>textarea{flex:1;min-height:110px;padding:7px 9px;border:1px solid #303030;border-radius:5px;background:#101010;color:#eee;font-family:Consolas,"Courier New",monospace;font-size:12px;line-height:1.5;resize:vertical}.field-control>textarea.locked{opacity:.6}.field-docs{align-self:flex-start;color:#8fb4dd;font-size:11px;text-decoration:none}.field-docs:hover{text-decoration:underline}
+.field-control>textarea,.multiline-field>textarea{flex:1;min-height:110px;padding:7px 9px;border:1px solid #303030;border-radius:5px;background:#101010;color:#eee;font-family:Consolas,"Courier New",monospace;font-size:12px;line-height:1.5;resize:vertical}.multiline-field{display:flex;flex:1;flex-direction:column;gap:7px}.multiline-field>.button{align-self:flex-start}.field-control>textarea.locked,.multiline-field>textarea.locked{opacity:.6}.field-docs{align-self:flex-start;color:#8fb4dd;font-size:11px;text-decoration:none}.field-docs:hover{text-decoration:underline}
 
 /* Suggested lines for a multiline setting */
 .suggestion-dialog{width:min(620px,100%)}

@@ -560,6 +560,88 @@ pub fn app_dir(root: &Path, id: &str) -> PathBuf {
     root.join("apps").join(id)
 }
 
+/// Environment textbox every app gets. A recipe can declare this key itself to
+/// supply help, docs and suggestions; otherwise Autark adds the field.
+pub const ADVANCED_ENV: &str = "advanced_env";
+
+pub fn ensure_advanced_env(manifest: &mut Manifest) {
+    if manifest.settings.iter().any(|setting| setting.key == ADVANCED_ENV) {
+        return;
+    }
+    manifest.settings.push(AppSetting {
+        key: ADVANCED_ENV.to_string(),
+        label: "Extra environment".to_string(),
+        kind: SettingKind::Multiline,
+        default: Value::String(String::new()),
+        help: Some(
+            "One NAME=value per line. Blank lines and # comments are ignored. Values are applied last and override recipe defaults."
+                .to_string(),
+        ),
+        group: Some("Advanced".to_string()),
+        locked_by: Vec::new(),
+        docs: None,
+        suggestions: Vec::new(),
+    });
+}
+
+/// Reads the stored settings map without filtering it against a manifest, so a
+/// removed key is still visible while the old file is migrated.
+pub fn read_settings(app: &Path) -> Map<String, Value> {
+    fs::read_to_string(app.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Parses the `NAME=value` lines of an environment textbox. Later lines win.
+pub fn parse_advanced_env(text: &str) -> Result<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    for (number, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=').with_context(|| {
+            format!("invalid_argument: advanced_env line {} needs NAME=value", number + 1)
+        })?;
+        let name = name.trim();
+        if !is_env_name(name) {
+            bail!(
+                "invalid_argument: advanced_env line {} has an invalid variable name `{name}`",
+                number + 1
+            );
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        entries.push((name.to_string(), value.to_string()));
+    }
+    Ok(entries)
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Formats a stored setting value as an environment value. Multi-line and
+/// structured values have no environment form.
+pub fn env_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.contains(['\n', '\r']) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
 pub fn load_settings(app: &Path, manifest: &Manifest) -> Map<String, Value> {
     let mut values = manifest.defaults();
     let path = app.join("settings.json");
@@ -786,5 +868,46 @@ mod tests {
             "launch":{"run":["demo.exe"],"stop":[" "]}}"#;
         let manifest: Manifest = serde_json::from_str(blank_stop).unwrap();
         assert!(manifest.validate("demo").is_err());
+    }
+
+    #[test]
+    fn advanced_environment_is_added_once() {
+        let mut manifest = Manifest::default();
+        ensure_advanced_env(&mut manifest);
+        ensure_advanced_env(&mut manifest);
+        let fields: Vec<&AppSetting> = manifest
+            .settings
+            .iter()
+            .filter(|setting| setting.key == ADVANCED_ENV)
+            .collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].kind, SettingKind::Multiline);
+        assert_eq!(fields[0].group.as_deref(), Some("Advanced"));
+    }
+
+    #[test]
+    fn advanced_environment_parses_lines_and_quotes() {
+        let entries = parse_advanced_env(
+            "# comment\n\n HINDSIGHT_API_LLM_TIMEOUT = 600 \nHINDSIGHT_API_RETAIN_CUSTOM_INSTRUCTIONS=\"keep \"\"quoted\"\" text\"\nEMPTY=\n",
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ("HINDSIGHT_API_LLM_TIMEOUT".to_string(), "600".to_string()),
+                (
+                    "HINDSIGHT_API_RETAIN_CUSTOM_INSTRUCTIONS".to_string(),
+                    "keep \"\"quoted\"\" text".to_string()
+                ),
+                ("EMPTY".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn advanced_environment_rejects_invalid_lines() {
+        assert!(parse_advanced_env("NO_VALUE").is_err());
+        assert!(parse_advanced_env("BAD-NAME=1").is_err());
+        assert!(parse_advanced_env("1NAME=1").is_err());
     }
 }
