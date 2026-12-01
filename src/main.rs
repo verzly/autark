@@ -627,7 +627,7 @@ async fn open_app_terminal(
     session_id: String,
     cols: u16,
     rows: u16,
-) -> CmdResult<Vec<String>> {
+) -> CmdResult<apps::OpenedTerminal> {
     let inner = shared.inner().clone();
     let handle = app.clone();
     let task = inner.clone();

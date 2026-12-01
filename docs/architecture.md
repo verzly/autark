@@ -96,7 +96,7 @@ Commands (`invoke`, snake_case args):
 | `update_all` | `approve_effects: bool` | `State` |
 | `start_app` | `app_id` | `State` |
 | `run_action` | `app_id`, `action_id` | `State` |
-| `open_app_terminal` | `app_id`, unique `session_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment) | Header lines (`string[]`) |
+| `open_app_terminal` | `app_id`, unique `session_id`, `cols`, `rows` (starts a ConPTY shell in the app folder with the manifest environment; a console that still runs a job is attached instead) | `{ session_id, header, output, attached }` |
 | `restart_app_terminal` | `session_id`, `cols`, `rows` (replaces an idle console's shell with the current terminal setting; refuses while a job runs) | Header lines (`string[]`) |
 | `write_app_terminal` | `session_id`, `data` (keystrokes or terminal protocol replies for the running shell) | — |
 | `resize_app_terminal` | `session_id`, `cols`, `rows` | — |
@@ -148,8 +148,9 @@ own history at its next prompt where the shell offers one (bash, PowerShell), an
 Typing goes straight to the PTY while the helper releases, so manual input keeps its order.
 Bootstrap files are session-local; user shell profiles are not modified. Console control files use
 an explicit shared base directory because recipe environments can override TEMP.
-Full WebView destruction is not transparently recoverable by replaying historical terminal bytes,
-so a console whose page is gone is replaced on the next open; a console with a running job is not. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in. The terminal picker also offers a prompt style: shell default, the built-in Autark theme, or Custom. Custom edits the blank line, the symbol, whether the symbol starts a new line, and the user, path and symbol colours, with a live preview. Changing the style keeps open consoles on their previous prompt and offers the same Update open tabs action to restart idle ones. Closing the Custom editor returns to the picker where it opened, so the update offer stays reachable.
+Full WebView destruction keeps the backend session: reopening a console whose job is still running
+attaches to that session and replays its recent output (a bounded 128 KiB tail), while an idle console
+is replaced. Changing the default terminal type leaves already-open consoles on their original shell; the change offers to restart the idle ones through `restart_app_terminal`, and every job keeps the shell of the console it ran in. The terminal picker also offers a prompt style: shell default, the built-in Autark theme, or Custom. Custom edits the blank line, the symbol, whether the symbol starts a new line, and the user, path and symbol colours, with a live preview. Changing the style keeps open consoles on their previous prompt and offers the same Update open tabs action to restart idle ones. Closing the Custom editor returns to the picker where it opened, so the update offer stays reachable.
 
 ### Types
 

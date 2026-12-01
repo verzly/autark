@@ -28,6 +28,7 @@ export interface State {
 }
 export type TerminalLifecycleState = "booting" | "ready" | "managed" | "interactive" | "exited" | "error";
 export interface TerminalStateEvent { app_id: string; session_id: string; state: TerminalLifecycleState; message?: string }
+export interface OpenedTerminal { session_id: string; header: string[]; output: string; attached: boolean }
 export const mockMode = () => import.meta.env.DEV && !("__TAURI_INTERNALS__" in window);
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -73,7 +74,7 @@ export const api = {
   startApp: (app_id: string) => invoke<State>("start_app", { app_id }),
   stopApp: (app_id: string) => invoke<State>("stop_app", { app_id }),
   runAction: (app_id: string, action_id: string) => invoke<State>("run_action", { app_id, action_id }),
-  openAppTerminal: (app_id: string, session_id: string, cols: number, rows: number) => invoke<string[]>("open_app_terminal", { app_id, session_id, cols, rows }),
+  openAppTerminal: (app_id: string, session_id: string, cols: number, rows: number) => invoke<OpenedTerminal>("open_app_terminal", { app_id, session_id, cols, rows }),
   restartAppTerminal: (session_id: string, cols: number, rows: number) => invoke<string[]>("restart_app_terminal", { session_id, cols, rows }),
   writeAppTerminal: (session_id: string, data: string) => invoke<void>("write_app_terminal", { session_id, data }),
   resizeAppTerminal: (session_id: string, cols: number, rows: number) => invoke<void>("resize_app_terminal", { session_id, cols, rows }),
