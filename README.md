@@ -63,6 +63,9 @@ For development use `scripts/dev.ps1`. It stops a leftover debug `autark.exe`
 first: a running debug build locks `target\debug\autark.exe` and cargo then fails
 with `failed to remove file ... (os error 5)`. A release Autark keeps running.
 
+`cargo dev` runs the same dev config (the alias is in `.cargo/config.toml`)
+without those cleanup steps.
+
 The dev build uses the `com.datarose.autark-dev` identifier from
 `tauri.dev.conf.json`, so its window, WebView profile and single-instance lock
 are separate from the release app and both can run at the same time.

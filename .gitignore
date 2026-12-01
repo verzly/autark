@@ -4,6 +4,7 @@ apm_modules/
 # Local agent state and generated development skills
 .slim/
 .planning/
+.worktrees/
 .agents/skills/
 .opencode/
 
