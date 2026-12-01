@@ -2033,6 +2033,16 @@ pub fn run_action(app: &AppHandle, shared: &Arc<Shared>, id: &str, action_id: &s
     result
 }
 
+/// What a renderer needs to show a console: the live session it must use, its pane header,
+/// the tail of the earlier output, and whether it attached to a console that was already open.
+#[derive(serde::Serialize)]
+pub struct OpenedTerminal {
+    pub session_id: String,
+    pub header: Vec<String>,
+    pub output: String,
+    pub attached: bool,
+}
+
 /// Opens a shell session behind an app's output pane.
 pub fn open_terminal(
     app: &AppHandle,
@@ -2041,7 +2051,7 @@ pub fn open_terminal(
     session_id: &str,
     cols: u16,
     rows: u16,
-) -> Result<Vec<String>> {
+) -> Result<OpenedTerminal> {
     let prior_session = {
         let terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
         if terminals.contains_key(session_id) {
@@ -2053,9 +2063,20 @@ pub fn open_terminal(
     if let Some((old_id, state)) = prior_session {
         // A ready console is closed politely; an interactive one has no renderer left
         // (the page that owned it is gone), so it can never be reached again.
-        // Anything running a job stays untouched: its child must finish first.
+        // A console that still runs a job keeps its PTY: the new renderer attaches to it
+        // instead of losing the running app and its output.
         if !matches!(state, "ready" | "interactive" | "booting" | "error") {
-            bail!("terminal session is {state}; finish or cancel the running job, then reopen the app");
+            let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(session) = terminals.get_mut(&old_id) {
+                session.ready(app)?;
+                return Ok(OpenedTerminal {
+                    session_id: old_id.clone(),
+                    header: Vec::new(),
+                    output: session.recent_output(),
+                    attached: true,
+                });
+            }
+            // The console ended between the two looks: fall through and start one.
         }
         let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mut old) = terminals.remove(&old_id) {
@@ -2120,7 +2141,7 @@ pub fn open_terminal(
     }
     terminals.insert(session_id.to_string(), session);
     terminals.get_mut(session_id).unwrap().start_output(app, id.to_string(), session_id.to_string());
-    Ok(header)
+    Ok(OpenedTerminal { session_id: session_id.to_string(), header, output: String::new(), attached: false })
 }
 
 /// Replace an idle console's shell with the current terminal setting, keeping its session id
@@ -2147,7 +2168,11 @@ pub fn restart_terminal(
         // Dropping the old session closes its shell before the new one starts.
         terminals.remove(session_id);
     }
-    open_terminal(app, shared, &app_id, session_id, cols, rows)
+    let terminal = open_terminal(app, shared, &app_id, session_id, cols, rows)?;
+    if terminal.attached {
+        bail!("terminal is busy with a foreground job");
+    }
+    Ok(terminal.header)
 }
 
 pub fn write_terminal(app: &AppHandle, shared: &Shared, id: &str, data: &str) -> Result<()> {

@@ -267,7 +267,9 @@ export default function App() {
     const installListeners = async () => {
       try {
         if (!await addSubscription(api.onTerminalOutput(event => {
-          const writer = terminalWriters.get(event.session_id);
+          // While a reattaching console rebinds, output still carries the old session id.
+          // One console belongs to an app, so the app's writer is the fallback.
+          const writer = terminalWriters.get(event.session_id) ?? terminalWriters.get(terminalSessions.get(event.app_id) ?? "");
           if (!disposed && writer?.appId === event.app_id) writer.write(event.data);
         }))) return;
         if (!await addSubscription(api.onTerminalRequest(event => {
@@ -1246,17 +1248,29 @@ const AppTerminal = (props: {
         catch (e) { fail(errText(e)); opening = false; return; }
         if (disposed) { opening = false; return; }
         sessionId = crypto.randomUUID();
-        unregisterSession = props.registerSession(appId, sessionId, data => {
+        const write = (data: string) => {
           if (disposed) return;
           if (terminalOutputReady) term.write(data);
           else pendingTerminalOutput.push(data);
-        }, () => fail("Terminal session ended. Reopen this app to start a new shell."));
+        };
+        const exit = () => fail("Terminal session ended. Reopen this app to start a new shell.");
+        unregisterSession = props.registerSession(appId, sessionId, write, exit);
         try {
           const openCols = term.cols, openRows = term.rows;
-          const lines = await api.openAppTerminal(appId, sessionId, openCols, openRows);
-          props.onHeader(lines);
+          const terminal = await api.openAppTerminal(appId, sessionId, openCols, openRows);
           if (disposed) { detachSession(true); return; }
-          await writeAndWait(term, `${lines.join("\r\n")}\r\n`);
+          if (terminal.session_id !== sessionId) {
+            // A console that still runs a job (the app outlived its page) is adopted:
+            // keep the live session id and replay its output into this model.
+            unregisterSession?.();
+            sessionId = terminal.session_id;
+            sessionDetached = false;
+            unregisterSession = props.registerSession(appId, sessionId, write, exit);
+          }
+          props.onHeader(terminal.header);
+          if (terminal.header.length > 0) await writeAndWait(term, `${terminal.header.join("\r\n")}\r\n`);
+          if (disposed) return;
+          if (terminal.output) await writeAndWait(term, terminal.output);
           if (disposed) return;
           while (pendingTerminalOutput.length > 0) {
             const output = pendingTerminalOutput.splice(0).join("");

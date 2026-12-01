@@ -238,7 +238,7 @@ pub fn app_window(root: &Path, id: &str, label: &str, command: &Command) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{autark_path, launcher, selected};
+    use super::{append_scrollback, autark_path, launcher, selected, SCROLLBACK_BYTES};
     use crate::tools::TerminalInfo;
     use std::path::Path;
 
@@ -275,6 +275,19 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_keeps_only_the_tail_at_a_line_boundary() {
+        let mut history = String::new();
+        append_scrollback(&mut history, "first\n");
+        assert_eq!(history, "first\n");
+        append_scrollback(&mut history, &"x".repeat(SCROLLBACK_BYTES));
+        assert!(history.len() <= SCROLLBACK_BYTES);
+        assert!(history.starts_with('x'));
+        history.clear();
+        append_scrollback(&mut history, &format!("{}\nKEEP\n", "y".repeat(SCROLLBACK_BYTES)));
+        assert_eq!(history, "KEEP\n");
+    }
+
+    #[test]
     fn the_default_shell_follows_git() {
         let without = TerminalInfo::default();
         assert_eq!(selected("system", &without), "powershell");
@@ -303,6 +316,25 @@ pub struct Session {
     gate: Arc<Mutex<Gate>>,
     alive: Arc<AtomicBool>,
     started: std::time::Instant,
+    /// Tail of what the shell printed, replayed when a new renderer reattaches.
+    scrollback: Arc<Mutex<String>>,
+}
+
+/// How much console output a reattaching renderer can get back.
+const SCROLLBACK_BYTES: usize = 128 * 1024;
+
+fn append_scrollback(buffer: &mut String, text: &str) {
+    buffer.push_str(text);
+    if buffer.len() <= SCROLLBACK_BYTES {
+        return;
+    }
+    let mut cut = buffer.len() - SCROLLBACK_BYTES;
+    while cut < buffer.len() && !buffer.is_char_boundary(cut) {
+        cut += 1;
+    }
+    // Start the replay at a line boundary, so a half escape sequence is not shown.
+    let tail = buffer[cut..].find('\n').map(|offset| cut + offset + 1).unwrap_or(cut);
+    buffer.drain(..tail);
 }
 
 #[derive(Default)]
@@ -571,6 +603,7 @@ impl Session {
         let ready_marker = format!("\u{1b}]6973;R;{session_id}\u{7}");
         let busy_marker = format!("\u{1b}]6973;C;{session_id}\u{7}");
         let reader_gate = gate.clone();
+        let reader_scrollback = self.scrollback.clone();
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             let mut carry: Vec<u8> = Vec::new();
@@ -597,6 +630,7 @@ impl Session {
                         let (text, rest) = split_prompt_markers(&pending, &ready_marker, &busy_marker, &reader_gate);
                         pending = rest;
                         if !text.is_empty() {
+                            append_scrollback(&mut reader_scrollback.lock().unwrap_or_else(|error| error.into_inner()), &text);
                             let _ = handle.emit(
                                 "terminal-output",
                                 TerminalOutput {
@@ -648,6 +682,10 @@ impl Session {
 
     pub fn queue_log(&self, text: &str) -> Result<()> {
         crate::console::write_log(&self.session_id, text)
+    }
+
+    pub fn recent_output(&self) -> String {
+        self.scrollback.lock().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     pub fn gate_state(&self) -> &'static str {
@@ -903,5 +941,6 @@ pub fn open_session(
         gate: Arc::new(Mutex::new(Gate { state: "booting", auto_takeover: true, ..Gate::default() })),
         alive: Arc::new(AtomicBool::new(true)),
         started: std::time::Instant::now(),
+        scrollback: Arc::new(Mutex::new(String::new())),
     })
 }
