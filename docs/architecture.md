@@ -30,6 +30,8 @@ Autark owns binaries in `<root>/bin`; it does not install tools machine-wide. Mi
 `MISE_BIN`, and `mise` on PATH. `force_local_mise` prevents fallback when no local binary exists.
 `Settings.bin_in_path` records the requested registration; `State.mise.bin_in_path` reports actual HKCU PATH state.
 `State.mise` includes availability, source, path, version, local/bin paths, built-in binary entries, and force-local state.
+Binaries a marketplace app claims through `{root}/bin` in `installed_check` or `version_check` are left out of the
+built-in list, and removing that app uninstalls them with `bin remove`.
 
 When an app runs, its environment is scoped like this:
 
