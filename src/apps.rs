@@ -142,6 +142,8 @@ pub struct AppState {
     pub version_latest: Option<String>,
     pub upstream: Option<String>,
     pub update_available: bool,
+    /// The installed recipe's settings schema is older than the catalogue recipe.
+    pub settings_update_available: bool,
     pub installed: bool,
     pub phase: Phase,
     /// A child process is still registered for this app, even if the phase says otherwise.
@@ -219,6 +221,7 @@ pub struct AppRecord {
     pub installed_version: Option<String>,
     pub app_version: Option<String>,
     pub version_latest: Option<String>,
+    pub settings_update_available: bool,
     pub installed: bool,
     pub phase: Phase,
     pub url: Option<String>,
@@ -239,19 +242,17 @@ impl AppRecord {
         let installed_preview = installed_record.as_ref().and_then(|record| record.source.clone());
         let installed_source_ref = installed_record.as_ref().and_then(|record| record.source_ref.clone());
         let version_latest = (in_catalogue && !local).then(|| catalogue.version.clone());
-        // An installed app keeps its own recipe unless the catalogue is strictly
-        // newer, so a source that points at an older branch cannot hide the
-        // settings and actions the app already has. When the catalogue wins, the
-        // app runs the stable recipe, so it is no longer a preview.
-        let (mut manifest, preview) = match Manifest::load(&app_dir) {
-            Ok(local_recipe)
-                if installed_preview.is_some()
-                    || (installed_record.is_some()
-                        && !newer(&catalogue.version, &local_recipe.version)) =>
-            {
-                (local_recipe, installed_preview)
-            }
-            _ => (catalogue, None),
+        let mut catalogue = catalogue;
+        manifest::ensure_advanced_env(&mut catalogue);
+        let mut local_recipe = Manifest::load(&app_dir).ok();
+        if let Some(local) = &mut local_recipe {
+            manifest::ensure_advanced_env(local);
+        }
+        // A recipe that only changes the settings schema is not applied on reload:
+        // the app page offers it as a separate action next to Update.
+        let (mut manifest, preview) = match (installed_record.is_some(), local_recipe) {
+            (true, Some(local_recipe)) => (local_recipe, installed_preview),
+            _ => (catalogue.clone(), None),
         };
         manifest::ensure_advanced_env(&mut manifest);
         let values = manifest::load_settings(&app_dir, &manifest);
@@ -263,6 +264,14 @@ impl AppRecord {
             .and_then(|template| manifest::expand(template, root, &app_dir, &values).ok())
             .map(|path| PathBuf::from(path).exists());
         let installed = installed_record.is_some() && check.unwrap_or(true);
+        let settings_update_available = installed
+            && in_catalogue
+            && !local
+            && preview.is_none()
+            && !newer(&manifest.version, &catalogue.version)
+            && (manifest.settings != catalogue.settings
+                || manifest.env != catalogue.env
+                || manifest.env_keep_parent != catalogue.env_keep_parent);
         // Setup copies a preview icon next to the installed recipe under its file
         // name, so the marketplace folder may not hold it any more.
         let icon_data = if preview.is_some() {
@@ -285,6 +294,7 @@ impl AppRecord {
                 .and_then(|record| record.app_version.clone())
                 .filter(|_| installed),
             version_latest,
+            settings_update_available,
             installed,
             phase: if installed {
                 Phase::Installed
@@ -311,8 +321,8 @@ impl AppRecord {
     fn update_available(&self) -> bool {
         !self.local && self.installed
             && matches!(
-                (&self.installed_version, &self.version_latest),
-                (Some(installed), Some(latest)) if newer(latest, installed)
+                (&self.app_version, &self.latest_upstream),
+                (Some(installed), Some(latest)) if upstream_newer(latest, installed)
             )
     }
 
@@ -331,6 +341,7 @@ impl AppRecord {
             version_latest: self.version_latest.clone(),
             upstream: self.manifest.upstream.clone(),
             update_available: self.update_available(),
+            settings_update_available: self.settings_update_available,
             installed: self.installed,
             phase: self.phase,
             running,
@@ -375,6 +386,19 @@ fn resolve_source_ref(preference: Option<&str>, branch: Option<&str>) -> Option<
 #[cfg(test)]
 mod source_ref_tests {
     use super::*;
+
+    fn write_recipe(dir: &Path, recipe: &Manifest, source: Option<&str>) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("app.json"), serde_json::to_vec(recipe).unwrap()).unwrap();
+        manifest::write_installed(dir, &recipe.version, Some("5.0"), source.unwrap_or(""), None).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"old":7}"#).unwrap();
+    }
+
+    fn test_setting(key: &str) -> manifest::AppSetting {
+        serde_json::from_value(serde_json::json!({
+            "key": key, "label": key, "kind": "number", "default": 1
+        })).unwrap()
+    }
 
     #[test]
     fn source_ref_prefers_nonempty_preference_then_manifest_branch() {
@@ -434,6 +458,89 @@ mod source_ref_tests {
         for value in [Some("-option"), Some("feature branch"), Some("bad\nref"), Some("path..ref")] {
             assert!(validate_source_ref(value).is_err(), "{value:?}");
         }
+    }
+
+    #[test]
+    fn update_available_uses_upstream_app_version_not_recipe_version() {
+        let mut record = AppRecord::from_manifest(
+            Path::new("."),
+            Path::new("."),
+            Manifest::default(),
+            true,
+            false,
+        );
+        record.installed = true;
+        record.installed_version = Some("1.0.0".into());
+        record.version_latest = Some("2.0.0".into());
+        record.app_version = Some("1.0.0".into());
+        record.latest_upstream = Some("1.0.0".into());
+        assert!(!record.update_available());
+        record.latest_upstream = Some("1.0.1".into());
+        assert!(record.update_available());
+    }
+
+    #[test]
+    fn reload_keeps_installed_schema_and_settings_when_catalogue_is_newer() {
+        let dir = std::env::temp_dir().join(format!("autark-reload-schema-{}", now()));
+        let app_dir = manifest::app_dir(&dir, "demo");
+        let mut installed = Manifest::default();
+        installed.id = "demo".into();
+        installed.name = "Demo".into();
+        installed.description = "Fixture".into();
+        installed.version = "1.0".into();
+        installed.settings = vec![test_setting("old")];
+        write_recipe(&app_dir, &installed, None);
+        assert_eq!(Manifest::load(&app_dir).unwrap().settings[0].key, "old");
+        let mut catalogue = installed.clone();
+        catalogue.version = "2.0".into();
+        catalogue.settings = vec![test_setting("new")];
+        let snapshot = fs::read(app_dir.join("app.json")).unwrap();
+        let values = fs::read(app_dir.join("settings.json")).unwrap();
+        let record = AppRecord::from_manifest(&dir, &dir, catalogue.clone(), true, false);
+        assert!(record.manifest.settings.iter().any(|setting| setting.key == "old"), "{:?}", record.manifest.settings.iter().map(|setting| &setting.key).collect::<Vec<_>>());
+        assert!(!record.manifest.settings.iter().any(|setting| setting.key == "new"));
+        assert!(record.settings_update_available);
+        assert_eq!(fs::read(app_dir.join("app.json")).unwrap(), snapshot);
+        assert_eq!(fs::read(app_dir.join("settings.json")).unwrap(), values);
+        catalogue.version = "1.0".into();
+        let same_version = AppRecord::from_manifest(&dir, &dir, catalogue, true, false);
+        assert!(same_version.settings_update_available);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reload_suppresses_older_catalogue_preview_and_failed_install_check() {
+        let dir = std::env::temp_dir().join(format!("autark-reload-gates-{}", now()));
+        let app_dir = manifest::app_dir(&dir, "demo");
+        let mut installed = Manifest::default();
+        installed.id = "demo".into();
+        installed.name = "Demo".into();
+        installed.description = "Fixture".into();
+        installed.version = "2.0".into();
+        installed.settings = vec![test_setting("old")];
+        write_recipe(&app_dir, &installed, None);
+        let mut older = installed.clone();
+        older.version = "1.0".into();
+        older.settings = vec![test_setting("new")];
+        let record = AppRecord::from_manifest(&dir, &dir, older, true, false);
+        assert!(!record.settings_update_available);
+        let mut preview = installed.clone();
+        preview.version = "3.0".into();
+        write_recipe(&app_dir, &preview, Some("feature"));
+        assert_eq!(manifest::read_installed(&app_dir).unwrap().source.as_deref(), Some("feature"));
+        let record = AppRecord::from_manifest(&dir, &dir, installed.clone(), true, false);
+        assert!(!record.settings_update_available);
+        assert_eq!(record.preview.as_deref(), Some("feature"));
+        let mut broken = installed.clone();
+        broken.setup.installed_check = Some("missing".into());
+        write_recipe(&app_dir, &broken, None);
+        let mut changed_catalogue = installed;
+        changed_catalogue.version = "3.0".into();
+        changed_catalogue.settings = vec![test_setting("new")];
+        let record = AppRecord::from_manifest(&dir, &dir, changed_catalogue, true, false);
+        assert!(!record.installed);
+        assert!(!record.settings_update_available);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -689,9 +796,85 @@ fn backup_settings(app_dir: &std::path::Path) -> Result<Option<String>> {
     if !current.is_file() {
         return Ok(None);
     }
-    let name = format!("settings.json.bak-{}", now());
-    std::fs::copy(&current, app_dir.join(&name))?;
-    Ok(Some(name))
+    for suffix in 0u32.. {
+        let name = if suffix == 0 {
+            format!("settings.json.bak-{}", now())
+        } else {
+            format!("settings.json.bak-{}-{suffix}", now())
+        };
+        let mut backup = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(app_dir.join(&name));
+        match backup {
+            Ok(ref mut file) => {
+                std::io::copy(&mut std::fs::File::open(&current)?, file)?;
+                return Ok(Some(name));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
+}
+
+fn read_settings_strict(app_dir: &Path) -> Result<Map<String, Value>> {
+    let path = app_dir.join("settings.json");
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("cannot parse {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn write_settings_schema_files(
+    app_dir: &Path,
+    recipe: &Manifest,
+    values: &Map<String, Value>,
+) -> Result<()> {
+    let settings_path = app_dir.join("settings.json");
+    let recipe_path = app_dir.join("app.json");
+    let settings_bytes = serde_json::to_vec_pretty(values)?;
+    let recipe_bytes = serde_json::to_vec_pretty(recipe)?;
+    let old_settings = match fs::read(&settings_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("cannot read existing settings before schema update"),
+    };
+    let old_recipe = fs::read(&recipe_path).context("cannot read installed app.json before schema update")?;
+    if let Err(error) = fs::write(&settings_path, settings_bytes) {
+        if let Some(bytes) = old_settings {
+            fs::write(&settings_path, bytes).context("cannot roll back settings after settings write failure")?;
+        } else {
+            fs::remove_file(&settings_path)
+                .or_else(|remove_error| {
+                    if remove_error.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(remove_error)
+                    }
+                })
+                .context("cannot remove partial settings after settings write failure")?;
+        }
+        return Err(error).context("cannot write migrated settings");
+    }
+    if let Err(error) = fs::write(&recipe_path, recipe_bytes) {
+        let recipe_rollback = fs::write(&recipe_path, &old_recipe);
+        let settings_rollback = match old_settings {
+            Some(bytes) => fs::write(&settings_path, bytes),
+            None => {
+                fs::remove_file(&settings_path).or_else(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
+                })
+            }
+        };
+        if let Err(rollback) = recipe_rollback {
+            return Err(rollback).context("cannot roll back app.json after snapshot write failure");
+        }
+        if let Err(rollback) = settings_rollback {
+            return Err(rollback).context("cannot roll back settings after snapshot write failure");
+        }
+        return Err(error).context("cannot write updated app.json snapshot");
+    }
+    Ok(())
 }
 
 /// Moves values whose setting the new recipe dropped into the Advanced
@@ -762,6 +945,32 @@ fn migrate_removed_settings(
         values.insert(manifest::ADVANCED_ENV.to_string(), Value::String(text));
     }
     (migrated, dropped)
+}
+
+fn with_settings_schema(mut installed: Manifest, catalogue: &Manifest) -> Manifest {
+    installed.settings = catalogue.settings.clone();
+    installed.env = catalogue.env.clone();
+    installed.env_keep_parent = catalogue.env_keep_parent.clone();
+    manifest::ensure_advanced_env(&mut installed);
+    installed
+}
+
+fn app_update_manifest(
+    installed: Manifest,
+    catalogue: Option<Manifest>,
+    preview: Option<String>,
+) -> (Manifest, Option<String>) {
+    let update_catalogue =
+        catalogue.filter(|candidate| newer(&candidate.version, &installed.version));
+    let mut recipe = update_catalogue.unwrap_or_else(|| installed.clone());
+    recipe = with_settings_schema(recipe, &installed);
+    manifest::ensure_advanced_env(&mut recipe);
+    let preview = if recipe.version != installed.version && preview.is_some() {
+        None
+    } else {
+        preview
+    };
+    (recipe, preview)
 }
 
 /// Rebuilds the catalogue from the marketplace clone plus installed app snapshots.
@@ -879,45 +1088,14 @@ pub fn load_catalogue(core: &mut Core) -> Vec<String> {
             .position(|id| id == &record.manifest.id)
             .unwrap_or(usize::MAX)
     });
-    for record in &mut records {
-        apply_recipe_without_setup(&root, record);
-    }
     core.records = records;
     warnings
 }
 
-/// A recipe bump that leaves `setup` untouched is metadata only, so it can be
-/// adopted without reinstalling. A changed setup stays an explicit update: it
-/// may install tools or rewrite the app folder.
-fn apply_recipe_without_setup(root: &Path, record: &mut AppRecord) {
-    if !record.installed || record.preview.is_some() {
-        return;
-    }
-    let Some(latest) = record.version_latest.clone() else { return };
-    let Some(installed) = record.installed_version.clone() else { return };
-    let app_dir = manifest::app_dir(root, &record.manifest.id);
-    let Ok(local) = Manifest::load(&app_dir) else { return };
-    if !recipe_can_apply(&local, &record.manifest, &installed, &latest) {
-        return;
-    }
-    if manifest::snapshot_manifest(&app_dir, &record.manifest).is_err() {
-        return;
-    }
-    if manifest::rewrite_installed_version(&app_dir, &latest).is_err() {
-        return;
-    }
-    if let Some(icon) = record.manifest.icon_path(&record.manifest_dir) {
-        if let Some(name) = Path::new(&icon).file_name() {
-            let _ = fs::copy(&icon, app_dir.join(name));
-        }
-    }
-    record.installed_version = Some(latest);
-}
-
+#[cfg(test)]
 fn recipe_can_apply(local: &Manifest, catalogue: &Manifest, installed: &str, latest: &str) -> bool {
     catalogue.version == latest && newer(latest, installed) && local.setup == catalogue.setup
 }
-
 #[derive(Deserialize)]
 struct VersionsFile {
     schema: u32,
@@ -1070,6 +1248,14 @@ fn reserve_in(
     if operations.contains_key(app_id) {
         bail!("operation_in_progress: this app is already busy");
     }
+    if matches!(kind, "settings_update" | "marketplace")
+        && operations.values().any(|op| {
+            matches!(kind, "settings_update") && op.kind == "marketplace"
+                || kind == "marketplace" && op.kind == "settings_update"
+        })
+    {
+        bail!("operation_in_progress: marketplace or settings schema update is running");
+    }
     if kind == "update_all" || setup {
         if operations.values().any(|op| {
             op.kind == "update_all" || matches!(op.kind.as_str(), "install" | "update")
@@ -1172,6 +1358,22 @@ mod pg0_tests {
     }
 
     #[test]
+    fn settings_schema_reservation_conflicts_with_marketplace_and_same_app_settings_save() {
+        let mut operations = HashMap::new();
+        reserve_in(&mut operations, "app", "settings_update").unwrap();
+        assert!(reserve_in(&mut operations, "", "marketplace").is_err());
+        assert!(reserve_in(&mut operations, "app", "save_settings").is_err());
+
+        let mut operations = HashMap::new();
+        reserve_in(&mut operations, "", "marketplace").unwrap();
+        assert!(reserve_in(&mut operations, "app", "settings_update").is_err());
+
+        let mut operations = HashMap::new();
+        reserve_in(&mut operations, "app", "save_settings").unwrap();
+        assert!(reserve_in(&mut operations, "app", "settings_update").is_err());
+    }
+
+    #[test]
     fn pg0_rejected_preflight_releases_and_empty_preflight_keeps_reservation() {
         let mut operations = HashMap::new();
         reserve_pg0_in(&mut operations).unwrap();
@@ -1269,7 +1471,6 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     // Setup writes app files and installs tools; it does not delete the app folder,
     // so keep the existing console instead of ending it and losing its scrollback.
     let mut manifest = snapshot.manifest.clone();
-    let mut values = snapshot.settings.clone();
     let mut preview = snapshot.preview.clone();
     let core_settings = shared
         .core
@@ -1280,17 +1481,13 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     let root = core_settings.root_path();
     let force_local_mise = core_settings.force_local_mise;
     let app_dir = manifest::app_dir(&root, id);
-    if matches!(kind, SetupKind::Update) && preview.is_some() {
-        // An update only replaces a preview build when the stable recipe is strictly
-        // newer, and then it runs that recipe, not the snapshot from the branch.
-        if let Ok(stable) = Manifest::load(&marketplace::dir(&root).join("apps").join(id)) {
-            if newer(&stable.version, &manifest.version) {
-                values = manifest::load_settings(&app_dir, &stable);
-                manifest = stable;
-                preview = None;
-            }
-        }
+    if kind == SetupKind::Update {
+        let installed_recipe = Manifest::load(&app_dir)?;
+        let catalogue = Manifest::load(&marketplace::dir(&root).join("apps").join(id)).ok();
+        (manifest, preview) = app_update_manifest(installed_recipe, catalogue, preview);
     }
+    manifest::ensure_advanced_env(&mut manifest);
+    let values = manifest::load_settings(&app_dir, &manifest);
     let target_source_ref = resolve_source_ref(
         snapshot.prefs.source_ref.as_deref(),
         manifest.setup.source.as_ref().map(|source| source.branch.as_str()),
@@ -1334,32 +1531,6 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
         "runtime/uv-cache",
     ] {
         fs::create_dir_all(app_dir.join(sub))?;
-    }
-    let stored = manifest::read_settings(&app_dir);
-    if !stored.is_empty() && kind == SetupKind::Update {
-        let (migrated, dropped) =
-            migrate_removed_settings(&snapshot.manifest, &manifest, &stored, &mut values);
-        if !migrated.is_empty() {
-            let names: Vec<&str> = migrated
-                .iter()
-                .map(|line| line.split('=').next().unwrap_or(""))
-                .collect();
-            log(
-                app,
-                id,
-                format!("settings moved into Advanced environment: {}", names.join(", ")),
-            );
-        }
-        if !dropped.is_empty() {
-            log(
-                app,
-                id,
-                format!(
-                    "settings dropped by the new recipe with no environment form: {}",
-                    dropped.join(", ")
-                ),
-            );
-        }
     }
     if let Some(name) = backup_settings(&app_dir)? {
         log(app, id, format!("settings backed up to {name}"));
@@ -1490,6 +1661,61 @@ pub fn install(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> R
     }
     result
 }
+
+pub fn update_settings_schema(app: &AppHandle, shared: &Shared, id: &str) -> Result<()> {
+    let record = find_record(shared, id)?;
+    if !record.installed || record.local || record.preview.is_some() {
+        bail!("invalid_argument: settings schema update requires a stable installed marketplace app");
+    }
+    if record.phase.is_busy() || record.phase == Phase::Running || record.phase == Phase::Starting {
+        bail!("operation_in_progress: stop the app before updating settings");
+    }
+    let settings = shared.core.lock().unwrap_or_else(|error| error.into_inner()).settings.clone();
+    let root = settings.root_path();
+    let app_dir = manifest::app_dir(&root, id);
+    let catalogue_dir = marketplace::dir(&root).join("apps").join(id);
+    let mut catalogue = Manifest::load(&catalogue_dir)?;
+    manifest::ensure_advanced_env(&mut catalogue);
+    let mut old = Manifest::load(&app_dir)?;
+    manifest::ensure_advanced_env(&mut old);
+    if newer(&old.version, &catalogue.version) {
+        bail!("invalid_argument: catalogue settings schema is older than installed recipe");
+    }
+    if old.settings == catalogue.settings
+        && old.env == catalogue.env
+        && old.env_keep_parent == catalogue.env_keep_parent
+    {
+        bail!("invalid_argument: no settings schema update is available");
+    }
+    let updated = with_settings_schema(old.clone(), &catalogue);
+    let stored = read_settings_strict(&app_dir)?;
+    let mut values = stored.clone();
+    let (migrated, dropped) = migrate_removed_settings(&old, &updated, &stored, &mut values);
+    values.retain(|key, _| updated.settings.iter().any(|setting| &setting.key == key));
+    let values = manifest::validate_settings(&updated, &values, &app_dir)?;
+    let backup = backup_settings(&app_dir)?;
+    write_settings_schema_files(&app_dir, &updated, &values)?;
+    if let Some(name) = backup {
+        log(app, id, format!("settings backed up to {name}"));
+    }
+    if !migrated.is_empty() {
+        let names: Vec<&str> = migrated.iter().map(|line| line.split('=').next().unwrap_or("")).collect();
+        log(app, id, format!("settings moved into Advanced environment: {}", names.join(", ")));
+    }
+    if !dropped.is_empty() {
+        log(app, id, format!("settings dropped by the new recipe with no environment form: {}", dropped.join(", ")));
+    }
+    let mut core = shared.core.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(record) = core.records.iter_mut().find(|record| record.manifest.id == id) {
+        record.manifest = updated;
+        record.settings = values;
+        record.settings_update_available = false;
+    }
+    drop(core);
+    emit_state(app, shared);
+    Ok(())
+}
+
 
 fn write_mise_toml(app_dir: &Path, manifest: &Manifest) -> Result<()> {
     let mut text =
@@ -2694,6 +2920,18 @@ pub fn save_app_settings(
     id: &str,
     values: Map<String, Value>,
 ) -> Result<()> {
+    reserve(shared, id, "save_settings")?;
+    let result = save_app_settings_reserved(app, shared, id, values);
+    release(shared, id);
+    result
+}
+
+fn save_app_settings_reserved(
+    app: &AppHandle,
+    shared: &Shared,
+    id: &str,
+    values: Map<String, Value>,
+) -> Result<()> {
     let record = find_record(shared, id)?;
     if record.phase.is_busy() || record.phase == Phase::Running {
         bail!("operation_in_progress: stop the app before changing its settings");
@@ -3312,7 +3550,9 @@ mod settings_backup_tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.json"), r#"{"port":8890}"#).unwrap();
         let name = backup_settings(&dir).unwrap().unwrap();
+        let second_name = backup_settings(&dir).unwrap().unwrap();
         assert!(name.starts_with("settings.json.bak-"));
+        assert_ne!(name, second_name);
         assert_eq!(
             fs::read_to_string(dir.join(&name)).unwrap(),
             r#"{"port":8890}"#
@@ -3321,6 +3561,114 @@ mod settings_backup_tests {
             fs::read_to_string(dir.join("settings.json")).unwrap(),
             r#"{"port":8890}"#
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_update_recipe_keeps_runtime_recipe_and_migrates_values() {
+        let mut installed = Manifest::default();
+        installed.version = "1.0".into();
+        installed.launch.run = vec!["old-launch".into()];
+        installed.setup.steps.push(manifest::Step {
+            name: "old-setup".into(),
+            run: vec!["old".into()],
+            optional: false,
+            when_setting: None,
+        });
+        installed.settings = vec![setting("removed", serde_json::json!(4))];
+        installed.env.insert("REMOVED".into(), "{settings.removed}".into());
+        let mut catalogue = installed.clone();
+        catalogue.version = "2.0".into();
+        catalogue.launch.run = vec!["new-launch".into()];
+        catalogue.setup.steps.clear();
+        catalogue.settings.clear();
+        catalogue.env.insert("REMOVED".into(), "default".into());
+        let updated = with_settings_schema(installed.clone(), &catalogue);
+        assert_eq!(updated.version, "1.0");
+        assert_eq!(updated.launch.run, ["old-launch"]);
+        assert_eq!(updated.setup.steps[0].name, "old-setup");
+        let mut values = serde_json::Map::new();
+        values.insert("removed".into(), serde_json::json!(8));
+        let mut migrated_values = values.clone();
+        let (migrated, dropped) = migrate_removed_settings(&installed, &updated, &values, &mut migrated_values);
+        assert_eq!(migrated, ["REMOVED=8"]);
+        assert!(dropped.is_empty());
+        assert_eq!(migrated_values[manifest::ADVANCED_ENV], "REMOVED=8");
+    }
+
+    #[test]
+    fn schema_update_fixture_backs_up_settings_and_only_replaces_schema_fields() {
+        let root = std::env::temp_dir().join(format!("autark-schema-apply-{}", now()));
+        let dir = manifest::app_dir(&root, "demo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut installed = Manifest::default();
+        installed.id = "demo".into();
+        installed.name = "Demo".into();
+        installed.description = "Fixture".into();
+        installed.version = "1.0".into();
+        installed.launch.run = vec!["installed-launch".into()];
+        installed.setup.steps.push(manifest::Step {
+            name: "installed-setup".into(), run: vec!["old".into()], optional: false, when_setting: None,
+        });
+        installed.actions = vec![serde_json::from_value(serde_json::json!({
+            "id":"action", "label":"Action", "run":["old-action"]
+        })).unwrap()];
+        installed.settings = vec![setting("removed", serde_json::json!(4))];
+        installed.env.insert("REMOVED".into(), "{settings.removed}".into());
+        manifest::snapshot_manifest(&dir, &installed).unwrap();
+        manifest::write_installed(&dir, "1.0", Some("5.0"), "", None).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"removed":8}"#).unwrap();
+        let old_installed = fs::read(dir.join("installed.json")).unwrap();
+        let mut catalogue = installed.clone();
+        catalogue.version = "2.0".into();
+        catalogue.settings.clear();
+        catalogue.env.insert("REMOVED".into(), "default".into());
+        let updated = with_settings_schema(installed.clone(), &catalogue);
+        let stored = read_settings_strict(&dir).unwrap();
+        let mut values = stored.clone();
+        let (migrated, dropped) = migrate_removed_settings(&installed, &updated, &stored, &mut values);
+        values.retain(|key, _| updated.settings.iter().any(|setting| &setting.key == key));
+        let values = manifest::validate_settings(&updated, &values, &dir).unwrap();
+        let backup = backup_settings(&dir).unwrap().unwrap();
+        write_settings_schema_files(&dir, &updated, &values).unwrap();
+        let saved = Manifest::load(&dir).unwrap();
+        assert_eq!(saved.version, "1.0");
+        assert_eq!(saved.launch.run, ["installed-launch"]);
+        assert_eq!(saved.setup.steps[0].name, "installed-setup");
+        assert_eq!(saved.actions[0].id, "action");
+        assert_eq!(values[manifest::ADVANCED_ENV], "REMOVED=8");
+        assert_eq!(migrated, ["REMOVED=8"]);
+        assert!(dropped.is_empty());
+        assert_eq!(fs::read(dir.join("installed.json")).unwrap(), old_installed);
+        assert_eq!(read_settings_strict(&dir).unwrap()[manifest::ADVANCED_ENV], "REMOVED=8");
+        assert_eq!(fs::read(dir.join(backup)).unwrap(), br#"{"removed":8}"#);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn app_update_target_uses_catalogue_runtime_and_keeps_installed_schema() {
+        let mut installed = Manifest::default();
+        installed.version = "1.0".into();
+        installed.launch.run = vec!["old".into()];
+        installed.settings = vec![setting("kept", serde_json::json!(2))];
+        let mut catalogue = installed.clone();
+        catalogue.version = "2.0".into();
+        catalogue.launch.run = vec!["new".into()];
+        catalogue.settings.clear();
+        let (target, preview) = app_update_manifest(installed.clone(), Some(catalogue), None);
+        assert_eq!(target.version, "2.0");
+        assert_eq!(target.launch.run, ["new"]);
+        assert_eq!(target.settings[0].key, "kept");
+        assert!(preview.is_none());
+    }
+
+    #[test]
+    fn strict_settings_reader_rejects_corruption_and_allows_missing_file() {
+        let dir = std::env::temp_dir().join(format!("autark-strict-settings-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_settings_strict(&dir).unwrap().is_empty());
+        fs::write(dir.join("settings.json"), "{").unwrap();
+        assert!(read_settings_strict(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
