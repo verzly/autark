@@ -264,20 +264,30 @@ pub fn resolve(settings: &Settings, root: &Path) -> Option<PathBuf> {
 
 /// Every copy of `name` on PATH, so the setup steps can offer them as one click.
 fn where_tool(name: &str) -> Vec<PathBuf> {
-    let output = match new_command("where").arg(name).output() {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let mut found: Vec<PathBuf> = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let path = PathBuf::from(line.trim());
-        if line.trim().is_empty() || !path.is_file() {
-            continue;
-        }
-        if found.iter().any(|seen| seen.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
-            continue;
+    fn add(found: &mut Vec<PathBuf>, path: PathBuf) {
+        if !path.is_file() || found.iter().any(|seen| seen.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
+            return;
         }
         found.push(path);
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    if let Ok(output) = new_command("where").arg(name).output() {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if !line.trim().is_empty() {
+                    add(&mut found, PathBuf::from(line.trim()));
+                }
+            }
+        }
+    }
+    // A process started before a PATH entry was added cannot see it through
+    // `where`, so the user PATH is scanned as well (dev builds hit this).
+    if found.is_empty() {
+        for dir in user_path() {
+            let dir = PathBuf::from(dir);
+            add(&mut found, dir.join(name));
+            add(&mut found, dir.join(format!("{name}.exe")));
+        }
     }
     found
 }

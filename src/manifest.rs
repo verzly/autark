@@ -89,7 +89,7 @@ pub struct SettingSuggestion {
     pub help: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub url: String,
     #[serde(default = "default_branch")]
@@ -100,7 +100,7 @@ fn default_branch() -> String {
     "main".to_string()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub name: String,
     pub run: Vec<String>,
@@ -124,7 +124,7 @@ pub struct Action {
     pub confirm: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup {
     pub tools: BTreeMap<String, String>,
@@ -652,6 +652,16 @@ pub fn write_installed(app: &Path, version: &str, app_version: Option<&str>, sou
         source_ref: source_ref.map(str::to_string),
     };
     fs::create_dir_all(app)?;
+    fs::write(
+        app.join("installed.json"),
+        serde_json::to_string_pretty(&record)?,
+    )
+    .context("cannot write installed.json")
+}
+
+pub fn rewrite_installed_version(app: &Path, version: &str) -> Result<()> {
+    let mut record = read_installed(app).context("cannot read installed.json")?;
+    record.version = version.to_string();
     fs::write(
         app.join("installed.json"),
         serde_json::to_string_pretty(&record)?,

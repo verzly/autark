@@ -101,8 +101,9 @@ impl ErrorInfo {
 
     pub fn from_error(error: &anyhow::Error) -> Self {
         let text = format!("{error:#}");
-        const CODES: [&str; 7] = [
+        const CODES: [&str; 8] = [
             "operation_in_progress",
+            "dependency_conflict",
             "approval_required",
             "confirm_required",
             "invalid_argument",
@@ -379,6 +380,32 @@ mod source_ref_tests {
         assert_eq!(resolve_source_ref(Some("v1.2"), Some("main")).as_deref(), Some("v1.2"));
         assert_eq!(resolve_source_ref(None, Some("main")).as_deref(), Some("main"));
         assert_eq!(resolve_source_ref(Some(" "), Some("main")).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn app_bin_names_only_claims_files_directly_in_autark_bin() {
+        assert_eq!(
+            claimed_bin_names(Some("{root}/bin/mntwatch.exe"), Some("{root}/bin/mntwatch.exe")),
+            vec!["mntwatch.exe"]
+        );
+        assert_eq!(
+            claimed_bin_names(Some("{root}\\bin\\tool.exe"), Some("{root}/app/tool.exe")),
+            vec!["tool.exe"]
+        );
+        assert!(claimed_bin_names(Some("{root}/apps/x/tool.exe"), None).is_empty());
+        assert!(claimed_bin_names(Some("{root}/bin/sub/tool.exe"), None).is_empty());
+    }
+
+    #[test]
+    fn metadata_only_recipe_bump_skips_setup_changes() {
+        let mut local = Manifest::default();
+        local.version = "1.0.0".into();
+        let mut catalogue = local.clone();
+        catalogue.version = "1.0.1".into();
+        assert!(recipe_can_apply(&local, &catalogue, "1.0.0", "1.0.1"));
+        assert!(!recipe_can_apply(&local, &catalogue, "1.0.1", "1.0.1"));
+        catalogue.setup.tools.insert("git".into(), "latest".into());
+        assert!(!recipe_can_apply(&local, &catalogue, "1.0.0", "1.0.1"));
     }
 
     #[test]
@@ -771,8 +798,43 @@ pub fn load_catalogue(core: &mut Core) -> Vec<String> {
             .position(|id| id == &record.manifest.id)
             .unwrap_or(usize::MAX)
     });
+    for record in &mut records {
+        apply_recipe_without_setup(&root, record);
+    }
     core.records = records;
     warnings
+}
+
+/// A recipe bump that leaves `setup` untouched is metadata only, so it can be
+/// adopted without reinstalling. A changed setup stays an explicit update: it
+/// may install tools or rewrite the app folder.
+fn apply_recipe_without_setup(root: &Path, record: &mut AppRecord) {
+    if !record.installed || record.preview.is_some() {
+        return;
+    }
+    let Some(latest) = record.version_latest.clone() else { return };
+    let Some(installed) = record.installed_version.clone() else { return };
+    let app_dir = manifest::app_dir(root, &record.manifest.id);
+    let Ok(local) = Manifest::load(&app_dir) else { return };
+    if !recipe_can_apply(&local, &record.manifest, &installed, &latest) {
+        return;
+    }
+    if manifest::snapshot_manifest(&app_dir, &record.manifest).is_err() {
+        return;
+    }
+    if manifest::rewrite_installed_version(&app_dir, &latest).is_err() {
+        return;
+    }
+    if let Some(icon) = record.manifest.icon_path(&record.manifest_dir) {
+        if let Some(name) = Path::new(&icon).file_name() {
+            let _ = fs::copy(&icon, app_dir.join(name));
+        }
+    }
+    record.installed_version = Some(latest);
+}
+
+fn recipe_can_apply(local: &Manifest, catalogue: &Manifest, installed: &str, latest: &str) -> bool {
+    catalogue.version == latest && newer(latest, installed) && local.setup == catalogue.setup
 }
 
 #[derive(Deserialize)]
@@ -780,6 +842,35 @@ struct VersionsFile {
     schema: u32,
     #[serde(default)]
     apps: HashMap<String, String>,
+}
+
+/// Binary file names in Autark's bin that an app manifest claims as its own.
+/// They belong to the marketplace app, not to the built-in tools.
+fn app_bin_names(manifest: &Manifest) -> Vec<String> {
+    claimed_bin_names(
+        manifest.setup.installed_check.as_deref(),
+        manifest.setup.version_check.as_deref().and_then(|argv| argv.first()).map(String::as_str),
+    )
+}
+
+fn claimed_bin_names(installed_check: Option<&str>, version_program: Option<&str>) -> Vec<String> {
+    fn add(names: &mut Vec<String>, template: Option<&str>) {
+        let Some(rest) = template
+            .and_then(|value| value.strip_prefix("{root}/bin/").or_else(|| value.strip_prefix("{root}\\bin\\")))
+        else {
+            return;
+        };
+        if rest.is_empty() || rest.contains(['/', '\\']) {
+            return;
+        }
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(rest)) {
+            names.push(rest.to_string());
+        }
+    }
+    let mut names = Vec::new();
+    add(&mut names, installed_check);
+    add(&mut names, version_program);
+    names
 }
 
 pub fn wire(shared: &Shared) -> State {
@@ -805,6 +896,16 @@ pub fn wire(shared: &Shared) -> State {
         record.manifest.requirements.pg0,
     )));
     let busy = !operations.is_empty() || core.marketplace.refreshing;
+    // App binaries live in the same folder as the built-in tools but belong to
+    // their marketplace app, so the built-in list must not offer them.
+    let app_bins: Vec<String> = core
+        .records
+        .iter()
+        .flat_map(|record| app_bin_names(&record.manifest))
+        .collect();
+    let mut mise = core.mise.clone();
+    mise.bin
+        .retain(|entry| !app_bins.iter().any(|name| name.eq_ignore_ascii_case(&entry.name)));
     State {
         settings: core.settings.clone(),
         settings_path: settings::settings_path().to_string_lossy().to_string(),
@@ -813,7 +914,7 @@ pub fn wire(shared: &Shared) -> State {
         apps: core.records.iter().map(|record| record.wire(live.iter().any(|id| *id == record.manifest.id))).collect(),
         operations,
         busy,
-        mise: core.mise.clone(),
+        mise,
         bin: core.bin.clone(),
         git: core.git.clone(),
         terminal: core.terminal.clone(),
@@ -954,7 +1055,7 @@ fn pg0_preflight_in(
         return Ok(());
     }
     operations.remove("pg0.exe");
-    bail!("operation_in_progress: installed apps use pg0: {}", names.join(", "))
+    bail!("dependency_conflict: pg0 cannot be uninstalled while these apps are installed: {}", names.join(", "))
 }
 
 #[cfg(test)]
@@ -2373,10 +2474,49 @@ pub fn remove(app: &AppHandle, shared: &Arc<Shared>, id: &str, confirm: &str) ->
     result
 }
 
+/// Removes a binary the app installed into Autark's bin. bin drops its own
+/// record; when bin cannot run, the file is deleted directly.
+fn remove_app_binary(app: &AppHandle, settings: &Settings, root: &Path, id: &str, name: &str) {
+    let path = tools::bin_dir(root).join(name);
+    if !path.is_file() {
+        return;
+    }
+    if let Some(bin) = tools::resolve_bin(settings, root) {
+        let output = Command::new(bin)
+            .arg("remove")
+            .arg(&path)
+            .env("BIN_INSTALL_DIR", tools::bin_dir(root))
+            .env("BIN_CONFIG", tools::ensure_bin_config(root))
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                log(app, id, format!("removed {name} with bin"));
+                return;
+            }
+            Ok(output) => log(
+                app,
+                id,
+                format!("bin could not remove {name}: {}", String::from_utf8_lossy(&output.stderr).trim()),
+            ),
+            Err(error) => log(app, id, format!("bin could not remove {name}: {error}")),
+        }
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => log(app, id, format!("removed {name} from Autark's bin")),
+        Err(error) => log(app, id, format!("could not remove {name}: {error}")),
+    }
+}
+
 fn remove_inner(app: &AppHandle, shared: &Shared, id: &str) -> Result<()> {
     set_phase(app, shared, id, Phase::Removing);
     kill_child(shared, id);
     let root = shared.root();
+    let settings = shared.plugin_settings();
+    if let Ok(record) = find_record(shared, id) {
+        for name in app_bin_names(&record.manifest) {
+            remove_app_binary(app, &settings, &root, id, &name);
+        }
+    }
     let app_dir = manifest::app_dir(&root, id);
     if app_dir.exists() {
         for entry in fs::read_dir(&app_dir)? {
