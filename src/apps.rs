@@ -3387,7 +3387,7 @@ pub fn reload_settings(shared: &Shared, settings: Settings) -> Result<()> {
 }
 
 /// Copies a directory tree, which fs::copy does not do.
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to).with_context(|| format!("cannot create {}", to.display()))?;
     for entry in fs::read_dir(from).with_context(|| format!("cannot read {}", from.display()))? {
         let entry = entry?;

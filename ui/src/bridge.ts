@@ -12,6 +12,7 @@ export interface SettingSuggestion { name: string; example?: string | null; docs
 export interface AppAction { id: string; label: string; confirm: boolean }
 export interface SettingsLock { key: string; var: string; value: string }
 export interface AppPrefs { auto_start: boolean; shortcut_autostart: boolean; shortcut_background: boolean; source_ref: string | null }
+export interface BackupInfo { path: string; created_at: string; autark_version: string; source_root: string; apps: string[] }
 export interface AppState {
   id: string; name: string; description: string; version_installed: string | null; version_app: string | null; version_latest: string | null;
     update_available: boolean; settings_update_available: boolean; installed: boolean; local: boolean; upstream: string | null; latest_upstream: string | null; source_ref: string | null; source_branch: string | null; installed_source_ref: string | null; source_reinstall_required: boolean; phase: Phase; running: boolean; preview: string | null; restore_available: boolean; settings: Record<string, unknown>; settings_schema: AppSetting[]; settings_locked: SettingsLock[]; prefs: AppPrefs; actions: AppAction[]; can_start: boolean;
@@ -85,6 +86,9 @@ export const api = {
   openApp: (app_id: string) => invoke<State>("open_app", { app_id }),
   removeApp: (app_id: string, confirm: string) => invoke<State>("remove_app", { app_id, confirm }),
   resetAutark: (confirm: string) => invoke<State>("reset_autark", { confirm }),
+  backupAutark: (app_ids: string[], destination: string) => invoke<{ state: State; path: string }>("backup_autark", { app_ids, destination }),
+  inspectAutarkBackup: (source: string) => invoke<BackupInfo>("inspect_autark_backup", { source }),
+  restoreAutarkBackup: (source: string, confirm: string) => invoke<State>("restore_autark_backup", { source, confirm }),
   saveAppSettings: (app_id: string, settings: Record<string, unknown>) => invoke<State>("save_app_settings", { app_id, settings }),
   probeLlm: (app_id: string, check: "endpoint" | "model" | "models", settings?: Record<string, unknown>) => invoke<string>("probe_llm", { app_id, check, settings }),
   saveAppPrefs: (app_id: string, prefs: AppState["prefs"]) => invoke<State>("save_app_prefs", { app_id, prefs }),

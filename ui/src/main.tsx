@@ -1,10 +1,10 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, AutarkUpdate, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
+import type { AppSetting, AppState, AutarkUpdate, BackupInfo, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
 import { api, mockMode } from "./bridge";
 
 type PromptTheme = Settings["terminal_prompt"];
-const SETTINGS_TABS = ["General", "Apps", "Preview", "Display", "Experimental", "About"] as const;
+const SETTINGS_TABS = ["General", "Apps", "Backup", "Preview", "Display", "Experimental", "About"] as const;
 type SettingsTab = typeof SETTINGS_TABS[number];
 
 const [upstreamVersions, setUpstreamVersions] = createSignal<Record<string, string | null>>({});
@@ -193,6 +193,11 @@ export default function App() {
   const [wizardStep, setWizardStep] = createSignal(1);
   const [resetConfirm, setResetConfirm] = createSignal(false);
   const [resetText, setResetText] = createSignal("");
+  const [backupApps, setBackupApps] = createSignal<string[] | null>(null);
+  const [backupPath, setBackupPath] = createSignal("");
+  const [backupRestoreSource, setBackupRestoreSource] = createSignal("");
+  const [backupRestoreInfo, setBackupRestoreInfo] = createSignal<BackupInfo | null>(null);
+  const [backupRestoreConfirm, setBackupRestoreConfirm] = createSignal("");
   // A mise that lives outside Autark's bin still gets a card, otherwise Built-in looks empty.
   const builtinApps = createMemo(() => {
     const mise = state().mise;
@@ -438,6 +443,56 @@ export default function App() {
     }
     catch (e) { setRequestError(errText(e)); return false; }
     finally { setBusy(false); }
+  };
+  const backupCandidates = () => state().apps.filter(a => a.installed);
+  const backupSelection = () => backupApps() ?? backupCandidates().map(a => a.id);
+  const toggleBackupApp = (id: string) => {
+    const selected = new Set(backupSelection());
+    if (selected.has(id)) selected.delete(id); else selected.add(id);
+    setBackupApps([...selected]);
+  };
+  const chooseBackupFolder = async () => {
+    if (mockMode()) { setBackupPath("D:\\Backups\\Autark-backup-demo"); return; }
+    const parent = await api.pickDirectory("backup_parent");
+    if (!parent) return;
+    await run(async () => {
+      const selected = backupSelection().filter(id => backupCandidates().some(a => a.id === id));
+      const result = await api.backupAutark(selected, parent);
+      setBackupPath(result.path);
+      return result.state;
+    });
+  };
+  const chooseRestoreFolder = async () => {
+    if (mockMode()) {
+      setBackupRestoreSource("D:\\Backups\\Autark-backup-demo");
+      setBackupRestoreInfo({ path: "D:\\Backups\\Autark-backup-demo", created_at: "2026-12-04T00:00:00Z", autark_version: "demo", source_root: state().settings.root, apps: backupCandidates().map(a => a.id) });
+      setBackupRestoreConfirm("");
+      return;
+    }
+    const source = await api.pickDirectory("backup_source");
+    if (!source) return;
+    try {
+      const info = await api.inspectAutarkBackup(source);
+      setBackupRestoreSource(source);
+      setBackupRestoreInfo(info);
+      setBackupRestoreConfirm("");
+    } catch (e) {
+      setRequestError(errText(e));
+    }
+  };
+  const restoreBackup = () => {
+    if (mockMode()) {
+      setBackupRestoreInfo(null);
+      setBackupRestoreSource("");
+      setBackupRestoreConfirm("");
+      return;
+    }
+    void run(() => api.restoreAutarkBackup(backupRestoreSource(), "RESTORE")).then(ok => {
+      if (!ok) return;
+      setBackupRestoreInfo(null);
+      setBackupRestoreSource("");
+      setBackupRestoreConfirm("");
+    });
   };
   const selectTab = (id: string | null) => {
     if (id === AUTARK_TAB) { setActive(AUTARK_TAB); setChooser(false); }
@@ -1660,6 +1715,25 @@ const AppMainPage = (props: {
           <Show when={!allConfirm()}><button class="button primary" disabled={state().busy || !state().apps.some(a => a.installed && a.update_available)} onClick={() => setAllConfirm(true)}>Update all</button></Show>
           <Show when={allConfirm()}><div class="confirm-strip"><span>Update every installed app now?</span><button class="button" onClick={() => setAllConfirm(false)}>Cancel</button><button class="button primary" disabled={state().busy} onClick={doUpdateAll}>Confirm</button></div></Show>
         </section>
+        </Show>
+        <Show when={settingsTab() === "Backup"}>
+          <section class="preference-section"><h2>Back up Autark</h2><p>Copies the Autark folder and the ticked app folders into a new backup directory. Running apps and shells stop first.</p>
+            <Show when={backupCandidates().length > 0} fallback={<p class="quiet">No installed apps to include.</p>}>
+              <div class="fields"><For each={backupCandidates()}>{a => <label class="preference-toggle"><input type="checkbox" role="switch" checked={backupSelection().includes(a.id)} onChange={() => toggleBackupApp(a.id)} /><span><b>{a.name}</b><small>{a.id}</small></span></label>}</For></div>
+            </Show>
+            <div class="market-filters" role="group" aria-label="Backup app selection"><button class="market-filter" onClick={() => setBackupApps(backupCandidates().map(a => a.id))}>Select all</button><button class="market-filter" onClick={() => setBackupApps([])}>Select none</button></div>
+            <button class="button primary" disabled={state().busy} onClick={() => void chooseBackupFolder()}>Create backup</button>
+            <Show when={backupPath()}><p class="settings-muted">Saved to <button class="path" onClick={() => void api.revealFile(backupPath())}>{backupPath()}</button></p></Show>
+          </section>
+          <section class="preference-section"><h2>Restore a backup</h2><p>Replaces Autark's files and the apps the backup includes. Apps outside the backup stay untouched. The current state moves to <code>backups/autark</code> first.</p>
+            <button class="button" disabled={state().busy} onClick={() => void chooseRestoreFolder()}>Choose backup folder</button>
+            <Show when={backupRestoreInfo()}>{info => <div class="inline-panel">
+              <p><b>{info().created_at}</b> · Autark {info().autark_version} · {info().apps.length ? `${info().apps.length} app(s): ${info().apps.join(", ")}` : "no apps"}</p>
+              <p class="settings-muted">Created from {info().source_root}</p>
+              <label>Type RESTORE<input value={backupRestoreConfirm()} onInput={e => setBackupRestoreConfirm(e.currentTarget.value)} /></label>
+              <div><button class="button" onClick={() => { setBackupRestoreInfo(null); setBackupRestoreSource(""); }}>Cancel</button><button class="button primary" disabled={state().busy || backupRestoreConfirm() !== "RESTORE"} onClick={() => restoreBackup()}>Restore</button></div>
+            </div>}</Show>
+          </section>
         </Show>
         <Show when={settingsTab() === "Preview"}>
           <section class="preference-section"><h2>Developer mode</h2><p>Adds preview controls to every app: load one app's recipe from a branch or pull request, refresh it, or restore it to the default branch.</p>
