@@ -1016,6 +1016,13 @@ async fn install_autark_update(
         .map_err(CmdError::from)?;
     let inner = shared.inner().clone();
     apps::stop_all(&inner);
+    // Console helper processes keep their own copy of the exe image open. Drop the
+    // sessions so they exit before the helper tries to replace the executable.
+    inner
+        .terminals
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     if let Err(error) = update::restart_with(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(error.into());

@@ -1209,6 +1209,9 @@ const AppTerminal = (props: {
   // xterm only takes keystrokes while its hidden textarea has focus, so the pane
   // keeps a handle it can focus again after the shell prints.
   onMount(() => { void initialize(); });
+  // Check the launcher's own release once per start, so About already knows
+  // whether an update exists instead of waiting for a manual button press.
+  onMount(() => { void checkAutarkUpdate(); });
   const initialize = async () => {
     try {
       const [{ Terminal }, { FitAddon }] = await Promise.all([
