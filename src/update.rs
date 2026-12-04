@@ -7,7 +7,6 @@ use std::process::Command;
 const REPO: &str = "verzly/autark";
 const ASSET: &str = "autark-windows-x64.exe";
 const CHECKSUM_ASSET: &str = "autark-windows-x64.exe.sha256";
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,7 +92,10 @@ pub fn restart_with(update: &Path) -> Result<()> {
             "-File",
         ])
         .arg(&helper)
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        // CREATE_NO_WINDOW alone keeps the helper alive after this process exits.
+        // DETACHED_PROCESS makes PowerShell ignore -File in this environment, so
+        // the old helper never ran and the update was silently left in TEMP.
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .with_context(|| format!("cannot start update helper at {}", helper.display()))?;
     Ok(())
@@ -192,12 +194,35 @@ $current = '@CURRENT@'
 $update = '@UPDATE@'
 $waitFor = @PID@
 $log = '@LOG@'
+function Write-UpdateLog($message) {
+  try { "$((Get-Date).ToString('o')) $message" | Out-File -LiteralPath $log -Append -Encoding utf8 } catch {}
+}
+Write-UpdateLog "update helper started; waiting for PID $waitFor"
 try {
-  while (Get-Process -Id $waitFor -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
-  Move-Item -LiteralPath $update -Destination $current -Force
+  $deadline = (Get-Date).AddSeconds(120)
+  while ((Get-Process -Id $waitFor -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+    Start-Sleep -Milliseconds 200
+  }
+  if (Get-Process -Id $waitFor -ErrorAction SilentlyContinue) {
+    throw "Autark PID $waitFor did not exit within 120 seconds"
+  }
+  $moved = $false
+  for ($attempt = 1; $attempt -le 20; $attempt++) {
+    try {
+      Move-Item -LiteralPath $update -Destination $current -Force
+      $moved = $true
+      break
+    } catch {
+      Write-UpdateLog "replace attempt $attempt failed: $($_.Exception.Message)"
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  if (-not $moved) { throw "could not replace $current" }
+  if (-not (Test-Path -LiteralPath $current)) { throw "replacement exe is missing" }
+  Write-UpdateLog "replaced $current; starting it"
   Start-Process -FilePath $current -WorkingDirectory (Split-Path -Parent $current)
 } catch {
-  try { "Autark update failed: $($_.Exception.Message)" | Out-File -LiteralPath $log -Append -Encoding utf8 } catch {}
+  Write-UpdateLog "Autark update failed: $($_.Exception.Message)"
   if (Test-Path -LiteralPath $current) {
     try { Start-Process -FilePath $current -WorkingDirectory (Split-Path -Parent $current) } catch {}
   }
