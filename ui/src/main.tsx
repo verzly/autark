@@ -2039,16 +2039,24 @@ function SourceReleasePicker(props: { app: AppState; selected: string | null; di
   const updatePosition = () => {
     const rect = trigger?.getBoundingClientRect();
     if (!rect) return;
-    const below = window.innerHeight - rect.bottom - 8;
-    const above = rect.top - 8;
-    const openAbove = below < Math.min(260, above);
-    const available = Math.max(80, openAbove ? above : below);
+    const margin = 12;
+    const gap = 4;
+    const { clientWidth, clientHeight } = document.documentElement;
+    const right = clientWidth - margin;
+    const bottom = clientHeight - margin;
+    const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
+    const width = Math.max(0, Math.min(rect.width, right - margin));
+    const belowTop = clamp(rect.bottom + gap, margin, bottom);
+    const aboveBottom = clamp(rect.top - gap, margin, bottom);
+    const below = bottom - belowTop;
+    const above = aboveBottom - margin;
+    const openAbove = below < Math.min(280, above);
     setMenuStyle({
       position: "fixed",
-      left: `${rect.left}px`,
-      width: `${rect.width}px`,
-      maxHeight: `${Math.min(280, available)}px`,
-      ...(openAbove ? { bottom: `${window.innerHeight - rect.top + 4}px` } : { top: `${rect.bottom + 4}px` }),
+      left: `${clamp(rect.left, margin, right - width)}px`,
+      width: `${width}px`,
+      maxHeight: `${Math.max(0, Math.min(280, openAbove ? above : below))}px`,
+      ...(openAbove ? { bottom: `${clientHeight - aboveBottom}px` } : { top: `${belowTop}px` }),
     });
   };
   const openMenu = (focus = false, focusIndex = selectedIndex()) => {
