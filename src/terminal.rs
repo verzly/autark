@@ -829,6 +829,8 @@ pub fn open_session(
     cols: u16,
     rows: u16,
 ) -> Result<Session> {
+    // The Output tab opens before installation, so its working directory may not exist yet.
+    fs::create_dir_all(app_dir).with_context(|| format!("cannot create {}", app_dir.display()))?;
     let session_dir = crate::console::create_session(session_id)?;
     let shell = selected(requested, shells);
     let mut program = match shell {
