@@ -26,6 +26,35 @@ use std::sync::OnceLock;
 static ARGS: OnceLock<LaunchArgs> = OnceLock::new();
 static TRAY_ID: &str = "autark-tray";
 
+/// A focus gap this long is the only time a stale renderer is worth checking.
+const FOCUS_GAP: std::time::Duration = std::time::Duration::from_secs(600);
+/// The heartbeat runs every 5 s; a 30 s wall-clock stall means the machine slept.
+const SLEEP_STALL_SECS: u64 = 30;
+static HEARTBEAT_STALL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records wall-clock stalls while the process is suspended. Instant pauses on some
+/// Windows sleep states, so the heartbeat measures the wall clock instead.
+fn spawn_heartbeat() {
+    std::thread::spawn(|| {
+        let mut last = std::time::SystemTime::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let now = std::time::SystemTime::now();
+            if let Ok(gap) = now.duration_since(last) {
+                let secs = gap.as_secs();
+                if secs > SLEEP_STALL_SECS {
+                    HEARTBEAT_STALL_SECS.fetch_max(secs, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            last = now;
+        }
+    });
+}
+
+fn should_reload_after_focus(gap: std::time::Duration, stalled_secs: u64) -> bool {
+    gap > FOCUS_GAP && stalled_secs > SLEEP_STALL_SECS
+}
+
 #[derive(Default, Clone)]
 struct LaunchArgs { app: Option<String>, start: bool, background: bool, shortcut: bool }
 
@@ -1159,10 +1188,12 @@ fn main() {
                     });
                 }
             }
+            spawn_heartbeat();
             if let Some(window) = app.get_webview_window("main") {
-                // Sleep can leave the WebView2 renderer blank. The wall clock keeps
-                // running across sleep, so a long gap means a resuming machine.
-                // The baseline is set now, so the first focus can already measure a gap.
+                // Sleep can leave the WebView2 renderer blank. A long focus gap alone is
+                // not proof: tray idle produces the same gap while the machine is awake.
+                // The heartbeat records an actual wall-clock stall, so only a real resume
+                // reloads the page and drops its in-memory state.
                 static LAST_FOCUS: std::sync::Mutex<Option<std::time::SystemTime>> =
                     std::sync::Mutex::new(None);
                 *LAST_FOCUS
@@ -1192,7 +1223,9 @@ fn main() {
                             *last = Some(now);
                             gap
                         };
-                        if gap.is_some_and(|gap| gap > std::time::Duration::from_secs(600)) {
+                        let stalled = HEARTBEAT_STALL_SECS
+                            .swap(0, std::sync::atomic::Ordering::Relaxed);
+                        if gap.is_some_and(|gap| should_reload_after_focus(gap, stalled)) {
                             if let Some(window) = handle.get_webview_window("main") {
                                 let _ = window.reload();
                             }
@@ -1372,4 +1405,25 @@ async fn uninstall_pg0(app: AppHandle, shared: TauriState<'_, Arc<Shared>>) -> C
     }
     result?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tray_reload_tests {
+    use super::should_reload_after_focus;
+    use std::time::Duration;
+
+    #[test]
+    fn a_long_idle_gap_does_not_reload_without_a_sleep_stall() {
+        assert!(!should_reload_after_focus(Duration::from_secs(3600), 0));
+    }
+
+    #[test]
+    fn a_resume_after_sleep_reloads() {
+        assert!(should_reload_after_focus(Duration::from_secs(3600), 61));
+    }
+
+    #[test]
+    fn a_short_gap_does_not_reload_even_after_a_stall() {
+        assert!(!should_reload_after_focus(Duration::from_secs(300), 61));
+    }
 }

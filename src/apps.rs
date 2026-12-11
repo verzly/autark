@@ -2328,6 +2328,12 @@ pub struct OpenedTerminal {
 }
 
 /// Opens a shell session behind an app's output pane.
+/// A live console can serve a new renderer. A booting/error helper and an unmanaged
+/// foreground job have no usable prompt, so they are replaced.
+fn console_attach(state: &str) -> bool {
+    !matches!(state, "interactive" | "booting" | "error")
+}
+
 pub fn open_terminal(
     app: &AppHandle,
     shared: &Arc<Shared>,
@@ -2345,11 +2351,10 @@ pub fn open_terminal(
             .map(|(old_id, session)| (old_id.clone(), session.gate_state()))
     };
     if let Some((old_id, state)) = prior_session {
-        // A ready console is closed politely; an interactive one has no renderer left
-        // (the page that owned it is gone), so it can never be reached again.
-        // A console that still runs a job keeps its PTY: the new renderer attaches to it
-        // instead of losing the running app and its output.
-        if !matches!(state, "ready" | "interactive" | "booting" | "error") {
+        // Every live console is adopted: a webview reload must not lose its scrollback
+        // or the running app. Only a helper that never finished booting, an unmanaged
+        // foreground job, or a failed helper starts over.
+        if console_attach(&state) {
             let mut terminals = shared.terminals.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(session) = terminals.get_mut(&old_id) {
                 session.ready(app)?;
@@ -3585,6 +3590,24 @@ mod pg0_migration_tests {
         assert!(migration_marker_matches(&target, "app-id"));
         assert!(!migration_marker_matches(&target, "other-app"));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+#[cfg(test)]
+mod console_attach_tests {
+    use super::console_attach;
+
+    #[test]
+    fn a_ready_console_is_adopted_across_a_webview_reload() {
+        for state in ["ready", "app_running", "managed", "cancelling", "releasing"] {
+            assert!(console_attach(state), "{state} should be adopted");
+        }
+    }
+
+    #[test]
+    fn a_helper_or_foreground_job_starts_over() {
+        for state in ["interactive", "booting", "error"] {
+            assert!(!console_attach(state), "{state} should start over");
+        }
     }
 }
 #[cfg(test)]
