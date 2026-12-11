@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import type { JSX } from "solid-js";
-import type { AppSetting, AppState, AutarkUpdate, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
+import type { AppRelease, AppSetting, AppState, AutarkUpdate, Phase, SettingSuggestion, Settings, State, TerminalStateEvent } from "./bridge";
 import { api, mockMode } from "./bridge";
 
 type PromptTheme = Settings["terminal_prompt"];
@@ -793,14 +793,14 @@ export default function App() {
     delete next[id];
     return next;
   });
-  const saveSourceRef = async (app: AppState, value: string) => {
-    const source_ref = value.trim() || null;
+  const saveSourceRef = async (app: AppState, value: string | null) => {
+    const source_ref = value?.trim() || null;
     const submitted = source_ref ?? "";
     setSourceRefDrafts(d => ({ ...d, [app.id]: submitted }));
     const prefs = { ...app.prefs, source_ref };
     if (mockMode()) {
-      const effectiveRef = source_ref ?? app.source_branch;
-      setState(s => ({ ...s, apps: s.apps.map(a => a.id === app.id ? { ...a, prefs, source_ref: effectiveRef, source_reinstall_required: a.installed && effectiveRef !== a.installed_source_ref } : a) }));
+      const effectiveRef = source_ref ?? (app.source_releases ? null : app.source_branch);
+      setState(s => ({ ...s, apps: s.apps.map(a => a.id === app.id ? { ...a, prefs, source_ref: effectiveRef, source_reinstall_required: a.installed && effectiveRef !== null && effectiveRef !== a.installed_source_ref } : a) }));
       clearSourceRefDraft(app.id, submitted);
       return;
     }
@@ -935,14 +935,15 @@ export default function App() {
     else installMarketplaceApp(a);
   };
   const installMarketplaceApp = (a: AppState) => {
+    if (busy() || working(a.phase)) return;
     setChooser(false); setSettingsOpen(false);
-    if (mockMode()) { openApp(a.id); action("install", a); return; }
+    if (mockMode()) { openApp(a.id); action(a.installed ? "update" : "install", a); return; }
     void run(async () => {
       const wasOpen = openIds().includes(a.id);
       const opened = wasOpen ? await api.setActiveTab(a.id) : await api.openAppTab(a.id);
       if (!wasOpen) setAutarkTab(false);
       setState(opened); setActive(a.id);
-      return api.installApp(a.id, true);
+      return a.installed ? api.updateApp(a.id, true) : api.installApp(a.id, true);
     });
   };
   const updateSettingsSchema = (a: AppState) => {
@@ -1820,12 +1821,18 @@ const AppMainPage = (props: {
                   <Show when={app().requirements.webview2}><span>WebView2</span></Show>
                 </div>
               </Show>
+              <Show when={app().source_releases && !app().local}><section class="preference-section">
+                <h3>Source version</h3>
+                <p>Choose which published release to install. Latest release is used by default.</p>
+                <SourceReleasePicker app={app()} selected={app().prefs.source_ref} disabled={busy() || working(app().phase)} onSelect={ref => void saveSourceRef(app(), ref)} />
+                <label class="field"><span>Git ref (tag, branch, or commit)</span><div class="field-control"><input class="search" aria-label="Git ref (tag, branch, or commit)" value={sourceRefValue(app())} disabled={busy() || working(app().phase)} onInput={e => setSourceRefDrafts(d => ({ ...d, [app().id]: e.currentTarget.value }))} /><button class="button" disabled={busy() || working(app().phase)} onClick={() => void saveSourceRef(app(), sourceRefValue(app()))}>Apply</button></div></label>
+              </section></Show>
               <div class="market-detail-actions">
-                <Show when={app().installed} fallback={<><button class="button market-view-action" disabled={working(app().phase)} onClick={() => { close(); openApp(app().id); }}><Icon name="eye" /> View</button><button class="button primary" disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="plus" /> Install</button></>}>
+                 <Show when={app().installed} fallback={<><button class="button market-view-action" disabled={busy() || working(app().phase)} onClick={() => { close(); openApp(app().id); }}><Icon name="eye" /> View</button><button class="button primary" disabled={busy() || working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name="plus" /> Install</button></>}>
                   <Show when={app().local}><button class="button market-view-action" disabled={busy()} onClick={() => { close(); replaceLocalApp(app()); }}>Edit</button></Show>
                   <Show when={app().settings_update_available && !app().local && !app().preview}><button class="button" disabled={state().busy || working(app().phase) || app().running || dirty(app())} onClick={() => updateSettingsSchema(app())}><Icon name="gear" /> Update settings schema</button></Show>
-                  <Show when={!app().local && (app().update_available || upstreamNewer(app()) || app().source_reinstall_required)}><button class={`button ${app().update_available || upstreamNewer(app()) ? "primary" : ""}`} disabled={working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name={app().source_reinstall_required && !(app().update_available || upstreamNewer(app())) ? "reload" : "download"} /> {app().source_reinstall_required && !(app().update_available || upstreamNewer(app())) ? "Reinstall" : "Update"}</button></Show>
-                  <button class="button primary" disabled={!opened() && working(app().phase)} onClick={() => { close(); opened() ? openApp(app().id) : activateMarketplaceApp(app()); }}><Icon name="eye" /> {opened() ? "Show" : "Open"}</button>
+                   <Show when={!app().local && (app().update_available || upstreamNewer(app()) || app().source_reinstall_required || app().source_releases)}><button class={`button ${app().update_available || upstreamNewer(app()) ? "primary" : ""}`} disabled={busy() || working(app().phase)} onClick={() => { close(); installMarketplaceApp(app()); }}><Icon name={app().source_reinstall_required && !(app().update_available || upstreamNewer(app())) ? "reload" : "download"} /> {app().source_reinstall_required && !(app().update_available || upstreamNewer(app())) ? "Reinstall" : "Update"}</button></Show>
+                   <button class="button primary" disabled={busy() || (!opened() && working(app().phase))} onClick={() => { close(); opened() ? openApp(app().id) : activateMarketplaceApp(app()); }}><Icon name="eye" /> {opened() ? "Show" : "Open"}</button>
                 </Show>
               </div>
             </div>
@@ -1904,16 +1911,13 @@ const AppMainPage = (props: {
             beforeFields={<>
               <Show when={a().settings_schema.some(field => field.key === "pg0_installation_dir")}><section class="preference-section"><h2>pg0 binaries</h2><p class="settings-muted">PostgreSQL payload: {String(a().settings.pg0_installation_dir ?? "unknown")}. The databases stay in this app's folder either way.</p><div class="row-buttons"><button class="button" disabled={busyApp() || dirty(a())} onClick={() => migratePg0(a(), true)}>Move to Autark</button><button class="button" disabled={busyApp() || dirty(a())} onClick={() => migratePg0(a(), false)}>Move into the app</button></div></section></Show>
               <Show when={!a().local && a().source_branch !== null}><section class="preference-section">
-                <h2>Source version</h2>
-                <p>Effective ref: <code>{a().source_ref ?? "unknown"}</code></p>
-                <Show when={a().latest_upstream}>{latest => <p>Latest app release: <code>{latest()}</code></p>}</Show>
-                <p>Selected: {a().prefs.source_ref ?? "Default branch"}</p>
-                <div class="row-buttons">
-                  <button class="button" aria-pressed={a().prefs.source_ref === null} disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), "")}>Default branch</button>
-                  <button class="button" aria-pressed={a().prefs.source_ref === a().source_branch} disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), a().source_branch ?? "")}>Branch: {a().source_branch}</button>
-                </div>
+                 <h2>Source version</h2>
+                  <p>Effective ref: <code>{a().source_ref ?? (a().source_releases ? "Latest release (resolved on install or update)" : a().source_branch ?? "not available")}</code></p>
+                 <Show when={a().latest_upstream}>{latest => <p>Latest app release: <code>{latest()}</code></p>}</Show>
+                 <Show when={a().source_releases}><p>Latest release is used by default.</p></Show>
+                 <SourceReleasePicker app={a()} selected={a().prefs.source_ref} disabled={busy() || busyApp()} onSelect={ref => void saveSourceRef(a(), ref)} />
                 <label class="field"><span>Git ref (tag, branch, or commit)</span><div class="field-control"><input class="search" aria-label="Git ref (tag, branch, or commit)" value={sourceRefValue(a())} disabled={busy() || busyApp()} onInput={e => setSourceRefDrafts(d => ({ ...d, [a().id]: e.currentTarget.value }))} /><button class="button" disabled={busy() || busyApp()} onClick={() => void saveSourceRef(a(), sourceRefValue(a()))}>Apply</button></div></label>
-                <p class="settings-muted">The app release above is not a git ref. Use a branch, tag, or commit that exists in the source repository.</p>
+                 <p class="settings-muted">The marketplace app version is display metadata. Use a branch, tag, or commit that exists in the source repository.</p>
                 <Show when={a().source_reinstall_required}><p class="settings-muted">Reinstall is required to apply {a().source_ref ?? "the selected source"}.</p></Show>
               </section></Show>
             </>}
@@ -1957,6 +1961,49 @@ const AppMainPage = (props: {
       </div>
     </Show>
   </div>;
+}
+
+function SourceReleasePicker(props: { app: AppState; selected: string | null; disabled: boolean; onSelect: (ref: string | null) => void }) {
+  const [releases, setReleases] = createSignal<AppRelease[]>([]);
+  const [page, setPage] = createSignal(0);
+  const [hasMore, setHasMore] = createSignal(true);
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const load = async () => {
+    if (!props.app.source_releases || loading() || !hasMore()) return;
+    setLoading(true);
+    setError("");
+    try {
+      const next = page() + 1;
+      const result = mockMode()
+        ? { releases: [{ tag: "v1.2.0", name: "v1.2.0", prerelease: false }, { tag: "v1.1.0", name: "v1.1.0", prerelease: false }], has_more: false }
+        : await api.appReleases(props.app.id, next);
+      setReleases(items => [...items, ...result.releases]);
+      setPage(next);
+      setHasMore(result.has_more);
+    } catch (e) { setError(errText(e)); }
+    finally { setLoading(false); }
+  };
+  const releaseRefs = () => releases().map(release => `refs/tags/${release.tag}`);
+  const customRef = () => props.selected && props.selected !== props.app.source_branch && !releaseRefs().includes(props.selected) ? props.selected : null;
+  return <>
+    <label class="field"><span>Selected source</span>
+      <select class="search" value={props.selected ?? ""} disabled={props.disabled} onFocus={() => { if (page() === 0) void load(); }} onChange={e => props.onSelect(e.currentTarget.value || null)}>
+        <option value="" selected={props.selected === null}>{props.app.source_releases ? "Latest release" : `Default branch${props.app.source_branch ? ` (${props.app.source_branch})` : ""}`}</option>
+        <Show when={props.app.source_branch}><option value={props.app.source_branch!} selected={props.selected === props.app.source_branch}>Recipe branch: {props.app.source_branch}</option></Show>
+        <For each={releases()}>{release => <option value={`refs/tags/${release.tag}`} selected={props.selected === `refs/tags/${release.tag}`}>{release.tag}{release.name && release.name !== release.tag ? ` — ${release.name}` : ""}{release.prerelease ? " (pre-release)" : ""}</option>}</For>
+        <Show when={customRef()}>{ref => <option value={ref()} selected={props.selected === ref()}>Custom ref: {ref()}</option>}</Show>
+      </select>
+    </label>
+    <Show when={props.app.source_releases}>
+      <div class="row-buttons">
+        <Show when={loading()}><span role="status">Loading releases…</span></Show>
+        <Show when={error()}><span class="setting-lock-note" role="alert">{error()}</span></Show>
+        <Show when={!loading() && !error() && page() > 0 && releases().length === 0}><span>No published releases found.</span></Show>
+        <Show when={!loading() && hasMore()}><button class="button" disabled={props.disabled} onClick={() => void load()}>{page() === 0 ? "Load releases" : "Load more releases"}</button></Show>
+      </div>
+    </Show>
+  </>;
 }
 
 type FolderEntry = { path: string; distros: string[] };

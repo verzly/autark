@@ -175,6 +175,7 @@ pub struct AppState {
     pub latest_upstream: Option<String>,
     pub source_ref: Option<String>,
     pub source_branch: Option<String>,
+    pub source_releases: bool,
     pub installed_source_ref: Option<String>,
     pub source_reinstall_required: bool,
 }
@@ -232,7 +233,6 @@ pub struct AppRecord {
     pub preview: Option<String>,
     pub latest_upstream: Option<String>,
     pub installed_source_ref: Option<String>,
-    pub source_reinstall_required: bool,
 }
 
 impl AppRecord {
@@ -312,7 +312,6 @@ impl AppRecord {
             preview: preview.filter(|_| installed),
             latest_upstream: None,
             installed_source_ref,
-            source_reinstall_required: false,
             manifest,
             local,
         }
@@ -330,7 +329,12 @@ impl AppRecord {
         let elapsed_secs = self
             .started_at
             .map(|started| now().saturating_sub(started));
-        let source_ref = resolve_source_ref(self.prefs.source_ref.as_deref(), self.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
+        let source = self.manifest.setup.source.as_ref();
+        let source_releases = source.and_then(crate::releases::github_repo).is_some();
+        let branch = source.map(|source| source.branch.as_str());
+        let source_ref = resolve_source_ref(self.prefs.source_ref.as_deref(), branch.filter(|_| !source_releases));
+        let source_reinstall_required = self.installed && source_ref.is_some()
+            && self.installed_source_ref != source_ref;
         AppState {
             id: self.manifest.id.clone(),
             local: self.local,
@@ -370,9 +374,10 @@ impl AppRecord {
             restore_available: self.preview.is_some(),
             latest_upstream: self.latest_upstream.clone(),
             source_ref,
-            source_branch: self.manifest.setup.source.as_ref().map(|source| source.branch.clone()),
+            source_branch: branch.map(str::to_string),
+            source_releases,
             installed_source_ref: self.installed_source_ref.clone(),
-            source_reinstall_required: self.source_reinstall_required,
+            source_reinstall_required,
         }
     }
 }
@@ -382,10 +387,55 @@ fn resolve_source_ref(preference: Option<&str>, branch: Option<&str>) -> Option<
         .or(branch)
         .map(str::to_string)
 }
+fn setup_source_ref(
+    source: Option<&manifest::Source>,
+    preference: Option<&str>,
+    latest_tag: impl FnOnce(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let Some(source) = source else { return Ok(None) };
+    if let Some(selected) = resolve_source_ref(preference, None) {
+        return Ok(Some(selected));
+    }
+    if let Some(repo) = crate::releases::github_repo(source) {
+        if let Some(tag) = latest_tag(&repo)? {
+            let reference = format!("refs/tags/{tag}");
+            validate_source_ref(Some(&reference))?;
+            return Ok(Some(reference));
+        }
+    }
+    Ok(Some(source.branch.clone()))
+}
+
+pub fn app_releases(shared: &Shared, id: &str, page: u32) -> Result<crate::releases::ReleasePage> {
+    let record = find_record(shared, id)?;
+    let repo = record.manifest.setup.source.as_ref().and_then(crate::releases::github_repo)
+        .context("invalid_argument: this app has no GitHub source repository")?;
+    crate::releases::list(&repo, page)
+}
 
 #[cfg(test)]
 mod source_ref_tests {
     use super::*;
+
+    #[test]
+    fn setup_prefers_latest_release_unless_the_user_pins_a_ref() {
+        let mut source = manifest::Source { url: "https://github.com/alice/app.git".into(), branch: "main".into() };
+        assert_eq!(setup_source_ref(Some(&source), None, |repo| {
+            assert_eq!(repo, "alice/app");
+            Ok(Some("v2".into()))
+        }).unwrap().as_deref(), Some("refs/tags/v2"));
+        for selected in ["refs/tags/v1", "main", "custom"] {
+            assert_eq!(setup_source_ref(Some(&source), Some(selected), |_| {
+                panic!("an explicit ref must not query GitHub")
+            }).unwrap().as_deref(), Some(selected));
+        }
+        assert_eq!(setup_source_ref(Some(&source), None, |_| Ok(None)).unwrap().as_deref(), Some("main"));
+        assert!(setup_source_ref(Some(&source), None, |_| bail!("rate limited")).is_err());
+        source.url = "https://gitlab.com/alice/app.git".into();
+        assert_eq!(setup_source_ref(Some(&source), None, |_| {
+            panic!("a non-GitHub source must not query GitHub")
+        }).unwrap().as_deref(), Some("main"));
+    }
 
     fn write_recipe(dir: &Path, recipe: &Manifest, source: Option<&str>) {
         fs::create_dir_all(dir).unwrap();
@@ -1055,8 +1105,6 @@ pub fn load_catalogue(core: &mut Core) -> Vec<String> {
     for (dir, manifest, in_catalogue, local) in discovered {
         let mut record = AppRecord::from_manifest(&root, &dir, manifest, in_catalogue, local);
         record.latest_upstream = core.marketplace.latest_versions.get(&record.manifest.id).cloned();
-        record.source_reinstall_required = record.installed && record.installed_source_ref
-            != resolve_source_ref(record.prefs.source_ref.as_deref(), record.manifest.setup.source.as_ref().map(|source| source.branch.as_str()));
         if let Some(old) = previous.remove(&record.manifest.id) {
             if old.phase.is_busy() || old.phase == Phase::Running {
                 record.phase = old.phase;
@@ -1488,10 +1536,11 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
     }
     manifest::ensure_advanced_env(&mut manifest);
     let values = manifest::load_settings(&app_dir, &manifest);
-    let target_source_ref = resolve_source_ref(
+    let target_source_ref = setup_source_ref(
+        manifest.setup.source.as_ref(),
         snapshot.prefs.source_ref.as_deref(),
-        manifest.setup.source.as_ref().map(|source| source.branch.as_str()),
-    );
+        crate::releases::latest_tag,
+    )?;
 
     set_phase(app, shared, id, kind.phase());
     mutate(app, shared, id, |record| {
@@ -1627,9 +1676,6 @@ pub fn setup(app: &AppHandle, shared: &Shared, id: &str, kind: SetupKind) -> Res
         record.app_version = app_version;
         record.preview = preview;
         record.installed_source_ref = target_source_ref.clone();
-        let branch = record.manifest.setup.source.as_ref().map(|source| source.branch.as_str());
-        let selected = resolve_source_ref(record.prefs.source_ref.as_deref(), branch);
-        record.source_reinstall_required = record.installed_source_ref != selected;
         record.phase = Phase::Installed;
         record.step = None;
         record.last_error = None;
@@ -3023,11 +3069,6 @@ pub fn save_app_prefs(app: &AppHandle, shared: &Shared, id: &str, prefs: Prefs) 
     prefs::save(&app_dir, &prefs)?;
     mutate(app, shared, id, |record| {
         record.prefs = prefs;
-        record.source_reinstall_required = record.installed
-            && record.installed_source_ref != resolve_source_ref(
-                record.prefs.source_ref.as_deref(),
-                record.manifest.setup.source.as_ref().map(|source| source.branch.as_str()),
-            );
     });
     Ok(())
 }
