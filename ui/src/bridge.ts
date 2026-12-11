@@ -14,7 +14,7 @@ export interface SettingsLock { key: string; var: string; value: string }
 export interface AppPrefs { auto_start: boolean; shortcut_autostart: boolean; shortcut_background: boolean; source_ref: string | null }
 export interface AppState {
   id: string; name: string; description: string; version_installed: string | null; version_app: string | null; version_latest: string | null;
-    update_available: boolean; settings_update_available: boolean; installed: boolean; local: boolean; upstream: string | null; latest_upstream: string | null; source_ref: string | null; source_branch: string | null; installed_source_ref: string | null; source_reinstall_required: boolean; phase: Phase; running: boolean; preview: string | null; restore_available: boolean; settings: Record<string, unknown>; settings_schema: AppSetting[]; settings_locked: SettingsLock[]; prefs: AppPrefs; actions: AppAction[]; can_start: boolean;
+    update_available: boolean; settings_update_available: boolean; installed: boolean; local: boolean; upstream: string | null; latest_upstream: string | null; source_ref: string | null; source_branch: string | null; source_releases: boolean; installed_source_ref: string | null; source_reinstall_required: boolean; phase: Phase; running: boolean; preview: string | null; restore_available: boolean; settings: Record<string, unknown>; settings_schema: AppSetting[]; settings_locked: SettingsLock[]; prefs: AppPrefs; actions: AppAction[]; can_start: boolean;
    url: string | null; homepage: string | null; license: string | null; icon_path: string | null; icon_data: string | null;
   requirements: { disk_gb: number | null; webview2: boolean };
   faq: { question: string; answer: string }[];
@@ -27,6 +27,7 @@ export interface State {
   apps: AppState[]; operations: { app_id: string; kind: string }[]; busy: boolean; mise: MiseInfo; bin: BinInfo; git: GitInfo; terminal: { bash: string | null; sh: string | null }; pg0: { available: boolean; version: string | null; path: string | null; installation: string; source: string | null; used_by: string[] };
 }
 export type TerminalLifecycleState = "booting" | "ready" | "managed" | "interactive" | "exited" | "error";
+export interface AppRelease { tag: string; name: string; prerelease: boolean }
 export interface TerminalStateEvent { app_id: string; session_id: string; state: TerminalLifecycleState; message?: string }
 export interface OpenedTerminal { session_id: string; header: string[]; output: string; attached: boolean }
 export const mockMode = () => import.meta.env.DEV && !("__TAURI_INTERNALS__" in window);
@@ -88,6 +89,7 @@ export const api = {
   saveAppSettings: (app_id: string, settings: Record<string, unknown>) => invoke<State>("save_app_settings", { app_id, settings }),
   probeLlm: (app_id: string, check: "endpoint" | "model" | "models", settings?: Record<string, unknown>) => invoke<string>("probe_llm", { app_id, check, settings }),
   saveAppPrefs: (app_id: string, prefs: AppState["prefs"]) => invoke<State>("save_app_prefs", { app_id, prefs }),
+  appReleases: (id: string, page: number) => invoke<{ releases: AppRelease[]; has_more: boolean }>("app_releases", { id, page }),
   createShortcut: (app_id: string) => invoke<State>("create_shortcut", { app_id }),
   cancelOperation: (app_id: string) => invoke<State>("cancel_operation", { app_id }),
   revealPath: (target: "root" | "marketplace" | "app" | "settings", app_id?: string) => invoke<void>("reveal_path", { target, ...(app_id ? { app_id } : {}) }),

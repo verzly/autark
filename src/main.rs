@@ -6,6 +6,7 @@ mod manifest;
 mod marketplace;
 mod local;
 mod prefs;
+mod releases;
 mod settings;
 mod terminal;
 mod tools;
@@ -855,6 +856,14 @@ fn probe_llm(shared: TauriState<'_, Arc<Shared>>, app_id: String, check: String,
 }
 
 #[tauri::command(rename_all = "snake_case")]
+async fn app_releases(shared: TauriState<'_, Arc<Shared>>, id: String, page: u32) -> CmdResult<releases::ReleasePage> {
+    let shared = shared.inner().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || apps::app_releases(&shared, &id, page))
+        .await
+        .map_err(|error| CmdError::new("internal", error.to_string()))??)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn save_app_prefs(app: AppHandle, shared: TauriState<'_, Arc<Shared>>, app_id: String, prefs: Prefs) -> CmdResult<State> {
     apps::save_app_prefs(&app, &shared, &app_id, prefs)?;
     Ok(apps::wire(&shared))
@@ -923,7 +932,11 @@ fn reconcile_tray(app: &AppHandle, settings: &Settings) {
     let _ = handle;
 }
 
-fn apply_startup(_app: &AppHandle, settings: &Settings) {
+fn apply_startup(app: &AppHandle, settings: &Settings) {
+    // The development instance must not change the release app's startup entry.
+    if app.config().identifier == "com.datarose.autark-dev" {
+        return;
+    }
     let mut command = tools::new_command("reg");
     if settings.start_with_windows && settings.tray_enabled {
         if let Ok(exe) = std::env::current_exe() {
@@ -1151,6 +1164,7 @@ fn main() {
             remove_app,
             save_app_settings,
             probe_llm,
+            app_releases,
             save_app_prefs,
             create_shortcut,
             cancel_operation,
