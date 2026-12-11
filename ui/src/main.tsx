@@ -2042,20 +2042,32 @@ function SourceReleasePicker(props: { app: AppState; selected: string | null; di
     const margin = 12;
     const gap = 4;
     const { clientWidth, clientHeight } = document.documentElement;
-    const right = clientWidth - margin;
-    const bottom = clientHeight - margin;
+    const surface = trigger?.closest(".market-detail-dialog, main.card")?.getBoundingClientRect();
+    const leftBound = Math.max(margin, (surface?.left ?? 0) + margin);
+    const rightBound = Math.min(clientWidth - margin, (surface?.right ?? clientWidth) - margin);
+    const left = Math.max(leftBound, Math.min(rect.left, rightBound));
+    const right = rightBound;
+    const top = Math.max(36 + margin, (surface?.top ?? 36) + margin);
+    const bottom = Math.min(clientHeight - margin, (surface?.bottom ?? clientHeight) - margin);
     const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
-    const width = Math.max(0, Math.min(rect.width, right - margin));
-    const belowTop = clamp(rect.bottom + gap, margin, bottom);
-    const aboveBottom = clamp(rect.top - gap, margin, bottom);
+    const width = Math.max(0, right - left);
+    const belowTop = clamp(rect.bottom + gap, top, bottom);
+    const aboveBottom = clamp(rect.top - gap, top, bottom);
     const below = bottom - belowTop;
-    const above = aboveBottom - margin;
-    const openAbove = below < Math.min(280, above);
+    const above = aboveBottom - top;
+    const openAbove = below < above;
+    const height = Math.max(0, openAbove ? above : below);
+    if (width <= 0 || height < 16 || (surface && (rect.bottom <= surface.top || rect.top >= surface.bottom))) {
+      closeMenu();
+      return;
+    }
     setMenuStyle({
       position: "fixed",
-      left: `${clamp(rect.left, margin, right - width)}px`,
-      width: `${width}px`,
-      maxHeight: `${Math.max(0, Math.min(280, openAbove ? above : below))}px`,
+      left: `${clamp(rect.left, leftBound, rightBound)}px`,
+      width: "max-content",
+      "min-width": `${Math.min(rect.width, width)}px`,
+      "max-width": `${width}px`,
+      "max-height": `${height}px`,
       ...(openAbove ? { bottom: `${clientHeight - aboveBottom}px` } : { top: `${belowTop}px` }),
     });
   };
@@ -2130,7 +2142,7 @@ function SourceReleasePicker(props: { app: AppState; selected: string | null; di
       <div class="field">
         <span>Selected source</span>
         <button ref={trigger} class="button source-picker-trigger" type="button" aria-haspopup="listbox" aria-expanded={open()} disabled={props.disabled} onClick={() => open() ? closeMenu() : openMenu()} onKeyDown={onTriggerKeyDown}>
-          <span>{choiceLabel(props.selected ?? "")}</span><span class="source-picker-chevron" aria-hidden="true">⌄</span>
+          <span>{choiceLabel(props.selected ?? "")}</span><span class="source-picker-chevron" aria-hidden="true" />
         </button>
       </div>
       <Show when={open()}>
