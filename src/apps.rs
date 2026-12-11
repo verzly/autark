@@ -2444,6 +2444,9 @@ pub fn open_terminal(
     };
     let (app_dir, app_name, app_version, isolated_env, probe) = if let Some(record) = record {
         let app_dir = manifest::app_dir(&root, id);
+        // Git Bash mounts the app's temporary directory as /tmp at startup.
+        let temp = app_dir.join("runtime").join("tmp");
+        fs::create_dir_all(&temp).with_context(|| format!("cannot create {}", temp.display()))?;
         let mut probe = tools::new_command("cmd.exe");
         apply_environment(&mut probe, &root, &app_dir, &record.manifest, &record.settings)?;
         (app_dir, record.manifest.name, record.manifest.version, true, probe)
