@@ -24,6 +24,12 @@ apps that are described by the marketplace (see `docs/marketplace-v1.md`). Autar
 
 `launcher-root.json` lives next to the exe when that folder is writable, otherwise in
 `%LOCALAPPDATA%/Autark/`. Everything else moves with `root`.
+Settings → Backup writes a backup folder outside the root. It holds the root-level files
+(`launcher-settings.json`, `marketplace/`, `local-apps/`, `runtime/`, `bin/`) and the ticked
+`apps/<id>/` folders, plus `autark-backup.json`. The `backups/` folder is never nested inside a
+backup. Restore moves the current root entries and every replaced app folder into
+`<root>/backups/autark/pre-restore-<stamp>/` before copying the backup back; apps that were not
+ticked when the backup was made stay untouched. Both operations stop running apps and shells first.
 
 Autark owns binaries in `<root>/bin`; it does not install tools machine-wide. Mise resolution prefers
 `<root>/bin/mise.exe`, then legacy `<root>/runtime/bin/mise.exe`, then an existing `Settings.mise_path`,
@@ -76,6 +82,9 @@ Commands (`invoke`, snake_case args):
 | `get_state` | — | `State` |
 | `save_settings` | `settings`, `move_folder?` | `State` |
 | `reset_autark` | `confirm` | `State`; requires typed word `RESET`, deletes everything inside Autark root, and reopens wizard |
+| `backup_autark` | `app_ids: string[]`, `destination` | `{ state, path }`; stops apps, writes `Autark-backup-<stamp>` under `destination` with the ticked apps |
+| `inspect_autark_backup` | `source` | Backup metadata (`created_at`, `autark_version`, `source_root`, `apps`) or an `invalid_argument` error |
+| `restore_autark_backup` | `source`, `confirm: "RESTORE"` | `State`; stops apps, moves the previous state to `backups/autark`, keeps apps the backup does not include |
 | `set_mise_path` | `path: string \| null` | `State` |
 | `install_mise` | — | `State` |
 | `update_mise` | — | `State` |

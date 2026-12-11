@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod backup;
 mod console;
 mod manifest;
 mod marketplace;
@@ -330,10 +331,136 @@ async fn reset_autark(
     Ok(apps::wire(&inner))
 }
 
+#[derive(Serialize)]
+struct BackupResult {
+    state: State,
+    path: String,
+}
+
+/// Stops every app and shell so files cannot change while they are copied.
+fn stop_for_backup(shared: &Shared) -> CmdResult<()> {
+    apps::stop_all(shared);
+    shared
+        .terminals
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    if !shared
+        .children
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+    {
+        return Err(CmdError::new(
+            "operation_in_progress",
+            "stop the running apps before backing up or restoring",
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn backup_autark(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    app_ids: Vec<String>,
+    destination: String,
+) -> CmdResult<BackupResult> {
+    let inner = shared.inner().clone();
+    if operation_running(&inner) {
+        return Err(CmdError::new("operation_in_progress", "another operation is running"));
+    }
+    if inner
+        .core
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .marketplace
+        .refreshing
+    {
+        return Err(CmdError::new("operation_in_progress", "the marketplace is refreshing"));
+    }
+    let task_shared = inner.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
+        stop_for_backup(&task_shared)?;
+        let path = backup::create(
+            &task_shared.root(),
+            std::path::Path::new(&destination),
+            &app_ids,
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))??;
+    let state = apps::wire(&inner);
+    apps::emit_state(&app, &inner);
+    Ok(BackupResult { state, path })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn inspect_autark_backup(source: String) -> CmdResult<backup::BackupInfo> {
+    Ok(backup::inspect(std::path::Path::new(&source))?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn restore_autark_backup(
+    app: AppHandle,
+    shared: TauriState<'_, Arc<Shared>>,
+    source: String,
+    confirm: String,
+) -> CmdResult<State> {
+    if confirm != "RESTORE" {
+        return Err(CmdError::new("confirm_required", "type RESTORE to confirm"));
+    }
+    let inner = shared.inner().clone();
+    if operation_running(&inner) {
+        return Err(CmdError::new("operation_in_progress", "another operation is running"));
+    }
+    if inner
+        .core
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .marketplace
+        .refreshing
+    {
+        return Err(CmdError::new("operation_in_progress", "the marketplace is refreshing"));
+    }
+    let task_shared = inner.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        stop_for_backup(&task_shared)?;
+        let root = task_shared.root();
+        backup::restore(&root, std::path::Path::new(&source), &confirm)?;
+        // Read the restored root's own settings: the pointer next to the exe may
+        // point elsewhere, and this root is the one the running instance keeps.
+        let mut settings = std::fs::read_to_string(root.join("launcher-settings.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+            .unwrap_or_default();
+        // A backup can come from another folder or machine; the running root wins.
+        settings.root = root.to_string_lossy().to_string();
+        let actual = tools::set_path_registration(&root, settings.bin_in_path)
+            .unwrap_or(settings.bin_in_path);
+        settings.bin_in_path = actual;
+        settings.save()?;
+        apps::reload_settings(&task_shared, settings)?;
+        apps::refresh_mise(&task_shared);
+        Ok(())
+    })
+    .await
+    .map_err(|error| CmdError::new("internal", error.to_string()))??;
+    let state = apps::wire(&inner);
+    reconcile_tray(&app, &state.settings);
+    apply_startup(&app, &state.settings);
+    apps::emit_state(&app, &inner);
+    Ok(state)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 fn pick_directory(target: String) -> Option<String> {
     let mut dialog = rfd::FileDialog::new().set_title(match target.as_str() {
         "root_parent" => "Choose the Autark folder",
+        "backup_parent" => "Choose where to save the backup",
+        "backup_source" => "Choose an Autark backup folder",
         _ => "Choose a folder",
     });
     if let Some(home) = std::env::var_os("USERPROFILE") {
@@ -1105,6 +1232,9 @@ fn main() {
             get_state,
             save_settings,
             reset_autark,
+            backup_autark,
+            inspect_autark_backup,
+            restore_autark_backup,
             set_mise_path,
             install_mise,
             update_mise,
