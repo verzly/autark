@@ -1777,7 +1777,52 @@ fn sync_source(
     target_ref: Option<&str>,
 ) -> Result<()> {
     let dir = app_dir.join("source");
-    if dir.join(".git").exists() {
+    let checkout = dir.join(".git").exists();
+    let target_ref = target_ref.filter(|target_ref| *target_ref != source.branch);
+    // Fetch a requested ref before the branch reset. A missing ref must fail while
+    // the existing checkout is still intact, not after it has been switched.
+    let target_commit = if checkout {
+        target_ref
+            .map(|target_ref| -> Result<String> {
+                let mut command = tools::new_command("git");
+                command
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["fetch", "--depth", "1", "origin", target_ref]);
+                apply_environment(&mut command, root, app_dir, manifest, values)?;
+                run_streaming(
+                    app,
+                    shared,
+                    id,
+                    format!("git fetch --depth 1 origin {target_ref}"),
+                    command,
+                    "operation",
+                    false,
+                )
+                .with_context(|| {
+                    format!(
+                        "invalid_argument: source ref `{target_ref}` is not available from {}",
+                        source.url
+                    )
+                })?;
+                let mut command = tools::new_command("git");
+                command.arg("-C").arg(&dir).args(["rev-parse", "FETCH_HEAD"]);
+                apply_environment(&mut command, root, app_dir, manifest, values)?;
+                let output = command.output().context("cannot read the fetched source commit")?;
+                if !output.status.success() {
+                    bail!("invalid_argument: source ref `{target_ref}` does not resolve to a commit");
+                }
+                let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if commit.is_empty() {
+                    bail!("invalid_argument: source ref `{target_ref}` does not resolve to a commit");
+                }
+                Ok(commit)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    if checkout {
         for args in [
             vec!["fetch", "--depth", "1", "origin", source.branch.as_str()],
             vec!["reset", "--hard", "FETCH_HEAD"],
@@ -1806,16 +1851,29 @@ fn sync_source(
         apply_environment(&mut command, root, app_dir, manifest, values)?;
         run_streaming(app, shared, id, "git clone".to_string(), command, "operation", false)?;
     }
-    if let Some(target_ref) = target_ref.filter(|target_ref| *target_ref != source.branch) {
-        for args in [
-            vec!["fetch", "--depth", "1", "origin", target_ref],
-            vec!["checkout", "--detach", "FETCH_HEAD"],
-            vec!["clean", "-fd"],
-        ] {
-            let mut command = tools::new_command("git");
-            command.arg("-C").arg(&dir).args(&args);
-            apply_environment(&mut command, root, app_dir, manifest, values)?;
-            run_streaming(app, shared, id, format!("git {}", args.join(" ")), command, "operation", false)?;
+    if let Some(target_ref) = target_ref {
+        if let Some(commit) = target_commit {
+            for args in [
+                vec!["checkout", "--detach", commit.as_str()],
+                vec!["clean", "-fd"],
+            ] {
+                let mut command = tools::new_command("git");
+                command.arg("-C").arg(&dir).args(&args);
+                apply_environment(&mut command, root, app_dir, manifest, values)?;
+                let label = format!("git checkout --detach {target_ref}");
+                run_streaming(app, shared, id, label, command, "operation", false)?;
+            }
+        } else {
+            for args in [
+                vec!["fetch", "--depth", "1", "origin", target_ref],
+                vec!["checkout", "--detach", "FETCH_HEAD"],
+                vec!["clean", "-fd"],
+            ] {
+                let mut command = tools::new_command("git");
+                command.arg("-C").arg(&dir).args(&args);
+                apply_environment(&mut command, root, app_dir, manifest, values)?;
+                run_streaming(app, shared, id, format!("git {}", args.join(" ")), command, "operation", false)?;
+            }
         }
     }
     Ok(())
